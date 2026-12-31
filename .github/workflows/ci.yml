@@ -43,3 +43,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $json = $out | ConvertFrom-Json
           if ($json.gdi_delta -ne 0) { throw "GDI leak detected: $($json.gdi_delta)" }
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: pwsh -File scripts/build_installer.ps1 -ReleaseDir target/release
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Noctis-installer-x64
+          path: |
+            dist/Noctis-v*-x64-setup.exe
+            dist/Noctis-v*-x64-setup.exe.sha256
+          if-no-files-found: error
