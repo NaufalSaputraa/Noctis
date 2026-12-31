@@ -8,12 +8,10 @@ License: MIT
 ShortDescription: Ultra-lightweight ambient desktop pet companion for Windows 11 with HiDPI glass arc menu and sandboxed .petpack support.
 Installers:
   - Architecture: x64
-    InstallerType: zip
-    NestedInstallerType: portable
-    NestedInstallerFiles:
-      - RelativeFilePath: pet-daemon.exe
-        PortableCommandAlias: noctis
-    InstallerUrl: https://github.com/NaufalSaputraa/Noctis/releases/download/v1.1.0/Noctis-v1.1.0-x64-portable.zip
-    InstallerSha256: 2584F89F196D7B5B5CEA2088A0F6423BF9D3B94F6C3757F333A15CEDDCB075CF
+    InstallerType: inno
+    Scope: user
+    UpgradeBehavior: install
+    InstallerUrl: https://github.com/NaufalSaputraa/Noctis/releases/download/v1.1.0/Noctis-v1.1.0-x64-setup.exe
+    InstallerSha256: 6C255A1D42928B9D0FDADF59F962AFEBCF6E14EE61279AEA8FB94C137B5ED5F0
 ManifestType: singleton
 ManifestVersion: 1.6.0

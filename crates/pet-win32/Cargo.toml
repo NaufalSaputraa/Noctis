@@ -8,6 +8,5 @@ license.workspace = true
 fontdue.workspace = true
 pet-core.workspace = true
 tiny-skia.workspace = true
-tracing.workspace = true
 windows.workspace = true
 windows-core = "0.58"
