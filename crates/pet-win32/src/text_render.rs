@@ -193,7 +193,7 @@ fn draw_line_at(
 pub fn pixmap_to_bgra(pixmap: &Pixmap) -> Vec<u8> {
     let src = pixmap.data();
     let mut out = vec![0u8; src.len()];
-    for (i, chunk) in src.chunks_exact(4).enumerate() {
+    for (i, chunk) in src.as_chunks::<4>().0.iter().enumerate() {
         let o = i * 4;
         out[o] = chunk[2];
         out[o + 1] = chunk[1];
