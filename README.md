@@ -13,9 +13,9 @@ Built with **Rust + native Win32** and a **Spawn-on-Demand Tauri v2 Control Stud
 
 <br/>
 
-<img src="docs/hero_noctis_selene.png" alt="Noctis and Selene vibing together live on Windows 11 desktop" width="640"/>
+<img src="docs/hero_noctis_selene.png" alt="Noctis and Selene official companions showcase" width="780"/>
 
-*Noctis & Selene vibing together to music directly on your desktop — crisp premultiplied alpha, zero white halo.*
+*Meet **Noctis** & **Selene** — crisp premultiplied-alpha sprites with zero white halo, designed to feel at home on dark & light desktops.*
 
 </div>
 
