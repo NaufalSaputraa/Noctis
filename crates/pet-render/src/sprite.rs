@@ -1,14 +1,19 @@
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::Arc;
 
 use tiny_skia::Pixmap;
 
 /// Pre-decoded sprite pack shared via `Arc` across one or more `PetEntity` instances.
+///
+/// Decoded `Pixmap` buffers are **deduplicated by unique PNG asset path**, so state aliases
+/// (e.g. `fall` -> `coyote_shock.png`, `zipping` -> `holding.png`) share a single GPU/CPU buffer.
 #[derive(Debug, Clone)]
 pub struct SpriteSheetPack {
     pub id: String,
     pub auto_flip_x: bool,
-    sprites: HashMap<String, Pixmap>,
+    textures: HashMap<String, Arc<Pixmap>>,
+    state_to_path: HashMap<String, String>,
 }
 
 impl SpriteSheetPack {
@@ -18,52 +23,106 @@ impl SpriteSheetPack {
         auto_flip_x: bool,
         state_pngs: &[(String, Vec<u8>)],
     ) -> Result<Self, String> {
-        let mut sprites = HashMap::new();
+        let mut textures: HashMap<String, Arc<Pixmap>> = HashMap::new();
+        let mut state_to_path: HashMap<String, String> = HashMap::new();
         for (state_key, bytes) in state_pngs {
             let pixmap = decode_png_to_pixmap(bytes)
                 .map_err(|e| format!("failed decoding '{state_key}' in pack '{id}': {e}"))?;
-            sprites.insert(state_key.clone(), pixmap);
+            textures.insert(state_key.clone(), Arc::new(pixmap));
+            state_to_path.insert(state_key.clone(), state_key.clone());
         }
-        if sprites.is_empty() {
+        if textures.is_empty() {
             return Err(format!("pack '{id}' contains no decodable sprites"));
         }
         Ok(Self {
             id,
             auto_flip_x,
-            sprites,
+            textures,
+            state_to_path,
         })
     }
 
-    /// Resolves a sprite using the deterministic state fallback chain.
+    /// Decodes manifest states while deduplicating shared PNG asset paths across aliases.
+    pub fn from_manifest_assets(
+        id: String,
+        auto_flip_x: bool,
+        state_paths: &[(String, String)],
+        asset_bytes: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self, String> {
+        let mut textures: HashMap<String, Arc<Pixmap>> = HashMap::new();
+        let mut state_to_path: HashMap<String, String> = HashMap::new();
+
+        for (state_key, rel_path) in state_paths {
+            let Some(bytes) = asset_bytes.get(rel_path) else {
+                continue;
+            };
+            if !textures.contains_key(rel_path) {
+                let pixmap = decode_png_to_pixmap(bytes)
+                    .map_err(|e| format!("failed decoding '{rel_path}' in pack '{id}': {e}"))?;
+                textures.insert(rel_path.clone(), Arc::new(pixmap));
+            }
+            state_to_path.insert(state_key.clone(), rel_path.clone());
+        }
+
+        if textures.is_empty() {
+            return Err(format!("pack '{id}' contains no decodable sprites"));
+        }
+        Ok(Self {
+            id,
+            auto_flip_x,
+            textures,
+            state_to_path,
+        })
+    }
+
+    /// Resolves a sprite using the deterministic 24-pose state fallback chain.
     pub fn resolve_sprite(&self, state_key: &str) -> Option<&Pixmap> {
         let chain: &[&str] = match state_key {
+            "idle_blink" => &["idle_blink", "idle"],
             "walk_1" => &["walk_1", "walk", "idle"],
             "walk_2" => &["walk_2", "walk_1", "walk", "idle"],
+            "walk_3" => &["walk_3", "walk_1", "walk", "idle"],
+            "walk_4" => &["walk_4", "walk_2", "walk_1", "walk", "idle"],
             "walk" => &["walk", "walk_1", "idle"],
+            "wave" => &["wave", "petted", "idle"],
             "sleep" => &["sleep", "idle"],
+            "drag_swing" => &["drag_swing", "dragged", "coyote_shock", "fall", "idle"],
             "dragged" => &["dragged", "coyote_shock", "fall", "idle"],
             "petted" => &["petted", "vibing_music", "idle"],
             "vibing_music" => &["vibing_music", "idle"],
             "coding_buddy" => &["coding_buddy", "idle"],
+            "celebrate" => &["celebrate", "wave", "petted", "vibing_music", "idle"],
             "coyote_shock" => &["coyote_shock", "fall", "idle"],
             "fall" => &["fall", "coyote_shock", "idle"],
+            "jump" => &["jump", "coyote_shock", "fall", "idle"],
+            "land_squish" => &["land_squish", "idle"],
             "compress_stomp" => &["compress_stomp", "holding", "idle"],
             "holding" | "file_drop_hover" | "zipping" | "scanning_ocr" | "organizing" => {
                 &[state_key, "holding", "idle"]
             }
             "perch" => &["perch", "idle"],
+            "stretch" => &["stretch", "idle"],
+            "peek" => &["peek", "idle"],
+            "climb_1" => &["climb_1", "perch", "idle"],
+            "climb_2" => &["climb_2", "climb_1", "perch", "idle"],
             other => &[other, "idle"],
         };
         for key in chain {
-            if let Some(pm) = self.sprites.get(*key) {
-                return Some(pm);
+            if let Some(path) = self.state_to_path.get(*key) {
+                if let Some(pm) = self.textures.get(path) {
+                    return Some(pm.as_ref());
+                }
             }
         }
-        self.sprites.values().next()
+        self.textures.values().next().map(|a| a.as_ref())
     }
 
     pub fn sprite_count(&self) -> usize {
-        self.sprites.len()
+        self.state_to_path.len()
+    }
+
+    pub fn unique_texture_count(&self) -> usize {
+        self.textures.len()
     }
 }
 

@@ -22,6 +22,8 @@ pub enum PetState {
     ScanningOcr,
     Organizing,
     CoyoteShock,
+    LandSquish,
+    Celebrate,
     Thrown,
     Falling,
     BeingPetted,
@@ -31,6 +33,9 @@ pub enum PetState {
     // P4: Autonomous ambient states & multi-pet interactions
     Greeting,
     RareQuirk,
+    Stretch,
+    WallClimb,
+    EdgePeek,
     PerchOnWindow,
     Wander,
     Idle,
@@ -48,12 +53,17 @@ impl PetState {
             | Self::ScanningOcr
             | Self::Organizing
             | Self::CoyoteShock
+            | Self::LandSquish
+            | Self::Celebrate
             | Self::Thrown
             | Self::Falling
             | Self::BeingPetted => 1,
             Self::CinemaGhost | Self::VibingMusic => 3,
             Self::Greeting
             | Self::RareQuirk
+            | Self::Stretch
+            | Self::WallClimb
+            | Self::EdgePeek
             | Self::PerchOnWindow
             | Self::Wander
             | Self::Idle
@@ -71,6 +81,8 @@ impl PetState {
             Self::ScanningOcr => "Scanning OCR",
             Self::Organizing => "Organizing",
             Self::CoyoteShock => "Coyote Shock",
+            Self::LandSquish => "Landing",
+            Self::Celebrate => "Celebrating",
             Self::Thrown => "Thrown",
             Self::Falling => "Falling",
             Self::BeingPetted => "Being Petted",
@@ -78,6 +90,9 @@ impl PetState {
             Self::VibingMusic => "Vibing Music",
             Self::Greeting => "Greeting",
             Self::RareQuirk => "Rare Quirk",
+            Self::Stretch => "Stretching",
+            Self::WallClimb => "Wall Climbing",
+            Self::EdgePeek => "Peeking",
             Self::PerchOnWindow => "Perched",
             Self::Wander => "Wandering",
             Self::Idle => "Idle",
@@ -117,6 +132,13 @@ pub struct FsmInput {
     pub suppress_coyote: bool,
     pub suppress_fade_ghost: bool,
     pub suppress_battery_saver: bool,
+    pub landed_impact: f32,
+    pub celebrate_trigger: bool,
+    pub wellness_nudge_active: bool,
+    pub allow_playful_autonomy: bool,
+    pub at_outer_left_wall: bool,
+    pub at_outer_right_wall: bool,
+    pub onboarding_wave: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -135,6 +157,9 @@ pub struct FsmOutput {
     pub target_fps: u32,
     pub timer_interval_ms: u32,
     pub wander_vx: f32,
+    pub climb_vy: f32,
+    pub peek_edge: Option<bool>,
+    pub is_blinking: bool,
     pub facing_right: bool,
     pub walk_cycle: f32,
 }
@@ -162,6 +187,16 @@ pub struct PetFsm {
     greeting_cooldown: f32,
     greeting_remaining: f32,
     quirk_remaining: f32,
+    land_squish_remaining: f32,
+    celebrate_remaining: f32,
+    stretch_remaining: f32,
+    stretch_cooldown: f32,
+    climb_remaining: f32,
+    peek_remaining: f32,
+    peek_right: bool,
+    was_napping: bool,
+    blink_countdown: f32,
+    blink_closed_remaining: f32,
     nod_sign: i8,
     nod_reversals: u8,
     nod_window_secs: f32,
@@ -191,6 +226,16 @@ impl PetFsm {
             greeting_cooldown: 0.0,
             greeting_remaining: 0.0,
             quirk_remaining: 0.0,
+            land_squish_remaining: 0.0,
+            celebrate_remaining: 0.0,
+            stretch_remaining: 0.0,
+            stretch_cooldown: 0.0,
+            climb_remaining: 0.0,
+            peek_remaining: 0.0,
+            peek_right: true,
+            was_napping: false,
+            blink_countdown: 3.6,
+            blink_closed_remaining: 0.0,
             nod_sign: 0,
             nod_reversals: 0,
             nod_window_secs: 0.0,
@@ -240,6 +285,9 @@ impl PetFsm {
                 target_fps: 0,
                 timer_interval_ms: 1000,
                 wander_vx: 0.0,
+                climb_vy: 0.0,
+                peek_edge: None,
+                is_blinking: false,
                 facing_right: self.facing_right,
                 walk_cycle: self.walk_cycle,
             };
@@ -263,6 +311,9 @@ impl PetFsm {
                     target_fps: 0,
                     timer_interval_ms: 250,
                     wander_vx: 0.0,
+                    climb_vy: 0.0,
+                    peek_edge: None,
+                    is_blinking: false,
                     facing_right: self.facing_right,
                     walk_cycle: self.walk_cycle,
                 };
@@ -303,15 +354,49 @@ impl PetFsm {
         } else {
             self.thrown_timer = (self.thrown_timer - dt).max(0.0);
         }
+        if input.landed_impact > 180.0 {
+            self.land_squish_remaining = 0.16;
+        } else {
+            self.land_squish_remaining = (self.land_squish_remaining - dt).max(0.0);
+        }
+        if input.celebrate_trigger {
+            self.celebrate_remaining = 2.2;
+        } else {
+            self.celebrate_remaining = (self.celebrate_remaining - dt).max(0.0);
+        }
+        self.stretch_cooldown = (self.stretch_cooldown - dt).max(0.0);
+        if input.wellness_nudge_active && self.stretch_cooldown <= 0.0 && self.stretch_remaining <= 0.0 {
+            self.stretch_remaining = 2.4;
+            self.stretch_cooldown = 180.0;
+        }
+        if self.was_napping && input.user_idle_secs < 10.0 {
+            self.was_napping = false;
+            self.stretch_remaining = 2.2;
+        }
 
-        // Personality tunes idle/wander tempo cleanly.
-        let (idle_target, wander_speed) = match input.personality {
-            Personality::Shy => (8.0, 38.0),
-            Personality::Chill => (self.idle_duration, 52.0),
-            Personality::Playful => (3.0, 74.0),
-        };
+        // Randomized natural blink timer (3.0–5.0s open, ~130 ms closed) during Idle.
+        let mut is_blinking = false;
+        if self.state == PetState::Idle {
+            if self.blink_closed_remaining > 0.0 {
+                self.blink_closed_remaining = (self.blink_closed_remaining - dt).max(0.0);
+                is_blinking = true;
+                if self.blink_closed_remaining == 0.0 {
+                    self.blink_countdown = 3.0 + self.next_rand_unit() * 2.0;
+                }
+            } else {
+                self.blink_countdown -= dt;
+                if self.blink_countdown <= 0.0 {
+                    self.blink_closed_remaining = 0.13;
+                    is_blinking = true;
+                }
+            }
+        } else {
+            self.blink_closed_remaining = 0.0;
+        }
 
         let mut wander_vx = 0.0_f32;
+        let mut climb_vy = 0.0_f32;
+        let mut peek_edge: Option<bool> = None;
         let mut show_exclamation = false;
         let mut show_headphones = false;
         let mut show_greeting = false;
@@ -339,8 +424,27 @@ impl PetFsm {
             self.greeting_cooldown = 18.0;
         }
 
+        let low_battery_early = !input.suppress_battery_saver
+            && (input.battery_saver || input.battery_percent.is_some_and(|p| p < 20));
+        let (idle_target, wander_speed) = match input.personality {
+            Personality::Shy => (8.0, 38.0),
+            Personality::Chill => (self.idle_duration, 52.0),
+            Personality::Playful => (3.0, 74.0),
+        };
+        let can_playful_autonomy = input.allow_playful_autonomy
+            && !input.reduced_motion
+            && !low_battery_early
+            && !cinema_active;
+
+        if !can_playful_autonomy {
+            self.climb_remaining = 0.0;
+            self.peek_remaining = 0.0;
+        }
+
         // Priority order: P1 (Direct) > P3 (Context Mirror) > P4 (Autonomous).
         if input.dragging {
+            self.climb_remaining = 0.0;
+            self.peek_remaining = 0.0;
             self.state = PetState::Dragged;
             expression = PetExpression::Normal;
             target_fps = 60;
@@ -349,7 +453,16 @@ impl PetFsm {
             expression = PetExpression::Shock;
             show_exclamation = true;
             target_fps = 60;
-        } else if !input.grounded {
+        } else if self.land_squish_remaining > 0.0 && input.grounded {
+            self.state = PetState::LandSquish;
+            expression = PetExpression::Normal;
+            target_fps = 60;
+        } else if self.celebrate_remaining > 0.0 && input.grounded {
+            self.state = PetState::Celebrate;
+            expression = PetExpression::Happy;
+            show_greeting = true;
+            target_fps = 30;
+        } else if !input.grounded && self.climb_remaining <= 0.0 {
             if self.thrown_timer > 0.0 || input.speed > 260.0 {
                 self.state = PetState::Thrown;
                 expression = if input.speed > 550.0 {
@@ -405,12 +518,31 @@ impl PetFsm {
             show_headphones = true;
             head_bob = input.audio_peak.clamp(0.0, 1.0);
             target_fps = 24;
-        } else if self.greeting_remaining > 0.0 {
-            self.greeting_remaining = (self.greeting_remaining - dt).max(0.0);
+        } else if self.greeting_remaining > 0.0 || input.onboarding_wave {
+            if self.greeting_remaining > 0.0 {
+                self.greeting_remaining = (self.greeting_remaining - dt).max(0.0);
+            }
             self.state = PetState::Greeting;
             expression = PetExpression::Happy;
             show_greeting = true;
             target_fps = 24;
+        } else if self.stretch_remaining > 0.0 {
+            self.stretch_remaining = (self.stretch_remaining - dt).max(0.0);
+            self.state = PetState::Stretch;
+            expression = PetExpression::Happy;
+            target_fps = 24;
+        } else if self.climb_remaining > 0.0 && can_playful_autonomy {
+            self.climb_remaining = (self.climb_remaining - dt).max(0.0);
+            self.state = PetState::WallClimb;
+            climb_vy = -42.0;
+            expression = PetExpression::Normal;
+            target_fps = 24;
+        } else if self.peek_remaining > 0.0 && can_playful_autonomy {
+            self.peek_remaining = (self.peek_remaining - dt).max(0.0);
+            self.state = PetState::EdgePeek;
+            peek_edge = Some(self.peek_right);
+            expression = PetExpression::Normal;
+            target_fps = 15;
         } else if self.quirk_remaining > 0.0 {
             self.quirk_remaining = (self.quirk_remaining - dt).max(0.0);
             self.state = PetState::RareQuirk;
@@ -422,6 +554,7 @@ impl PetFsm {
             expression = PetExpression::Normal;
             target_fps = 24;
         } else if input.user_idle_secs >= NAP_IDLE_THRESHOLD_SEC {
+            self.was_napping = true;
             self.state = PetState::Nap;
             expression = PetExpression::Sleepy;
             target_fps = 2;
@@ -453,13 +586,39 @@ impl PetFsm {
                         && self.state_timer >= idle_target
                     {
                         self.state_timer = 0.0;
-                        // Rare idle quirk: 2% chance when transitioning out of idle.
-                        if self.next_rand_unit() < 0.02 {
+                        let roll = self.next_rand_unit();
+                        let peek_chance = if input.personality == Personality::Shy {
+                            0.18
+                        } else {
+                            0.08
+                        };
+                        if roll < 0.02 {
                             self.quirk_remaining = 2.4;
                             self.state = PetState::RareQuirk;
                             expression = PetExpression::Happy;
                             rare_quirk_phase = self.quirk_remaining * 6.0;
                             target_fps = 24;
+                        } else if can_playful_autonomy
+                            && (input.at_outer_left_wall || input.at_outer_right_wall)
+                            && roll < 0.14
+                        {
+                            self.climb_remaining = 3.5 + self.next_rand_unit() * 2.0;
+                            self.facing_right = input.at_outer_right_wall;
+                            self.state = PetState::WallClimb;
+                            climb_vy = -42.0;
+                            expression = PetExpression::Normal;
+                            target_fps = 24;
+                        } else if can_playful_autonomy
+                            && (input.at_outer_left_wall || input.at_outer_right_wall)
+                            && roll < (0.14 + peek_chance)
+                        {
+                            self.peek_remaining = 2.8 + self.next_rand_unit() * 1.7;
+                            self.peek_right = input.at_outer_right_wall;
+                            self.facing_right = input.at_outer_right_wall;
+                            self.state = PetState::EdgePeek;
+                            peek_edge = Some(self.peek_right);
+                            expression = PetExpression::Normal;
+                            target_fps = 15;
                         } else {
                             self.state = PetState::Wander;
                             self.facing_right = !self.facing_right;
@@ -551,6 +710,9 @@ impl PetFsm {
             target_fps: effective_fps,
             timer_interval_ms,
             wander_vx,
+            climb_vy,
+            peek_edge,
+            is_blinking: self.state == PetState::Idle && is_blinking,
             facing_right: self.facing_right,
             walk_cycle: self.walk_cycle,
         }
@@ -607,5 +769,47 @@ mod tests {
         let out = fsm.tick(input);
         assert!(!out.should_hide);
         assert_ne!(out.state, PetState::StealthFreeze);
+    }
+
+    #[test]
+    fn land_squish_celebrate_and_idle_blink_work() {
+        let mut fsm = PetFsm::default();
+        let mut land = base_input();
+        land.landed_impact = 260.0;
+        assert_eq!(fsm.tick(land).state, PetState::LandSquish);
+
+        let mut cel = base_input();
+        cel.dt = 0.20;
+        cel.celebrate_trigger = true;
+        assert_eq!(fsm.tick(cel).state, PetState::Celebrate);
+
+        // Advance idle long enough to trigger natural blink.
+        let mut idle_fsm = PetFsm::default();
+        let mut saw_blink = false;
+        for _ in 0..40 {
+            let mut inp = base_input();
+            inp.dt = 0.12;
+            inp.foreground_is_reader = true;
+            if idle_fsm.tick(inp).is_blinking {
+                saw_blink = true;
+                break;
+            }
+        }
+        assert!(saw_blink, "idle pet should blink naturally");
+    }
+
+    #[test]
+    fn playful_autonomy_is_suppressed_by_battery_saver_and_deep_focus() {
+        let mut fsm = PetFsm::default();
+        let mut inp = base_input();
+        inp.dt = 0.5;
+        inp.at_outer_right_wall = true;
+        inp.allow_playful_autonomy = false;
+        inp.battery_saver = true;
+        for _ in 0..40 {
+            let st = fsm.tick(inp).state;
+            assert_ne!(st, PetState::WallClimb);
+            assert_ne!(st, PetState::EdgePeek);
+        }
     }
 }

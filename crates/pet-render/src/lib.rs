@@ -926,12 +926,18 @@ impl PetCanvas {
         } else {
             0.0
         };
+        let climb_bob = if state_key == "climb_1" || state_key == "climb_2" {
+            (pose.phase * 5.2).sin() * 4.0 * s
+        } else {
+            0.0
+        };
         let bob_y = (if state_key == "vibing_music" || state_key == "petted" {
             -pose.head_bob.abs() * 6.0 * s
         } else {
             0.0
         }) + stomp_y
-            + walk_hop;
+            + walk_hop
+            + climb_bob;
         let quirk_skew = if pose.rare_quirk_phase > 0.0 {
             pose.rare_quirk_phase.sin() * 0.10
         } else if pose.drag_tilt.abs() > 0.001 {
@@ -1520,5 +1526,31 @@ mod tests {
         // When flipped horizontally, solid rect moves to the RIGHT half.
         assert!(canvas.is_hit(110, 100), "right side should be hit when flipped");
         assert!(!canvas.is_hit(50, 100), "left side should be transparent when flipped");
+    }
+
+    #[test]
+    fn sprite_pack_deduplicates_shared_png_paths() {
+        let png = make_test_png(32, 32, (8, 8, 24, 24), [0x63, 0x66, 0xF1, 0xFF]);
+        let mut assets = std::collections::BTreeMap::new();
+        assets.insert("sprites/holding.png".to_string(), png.clone());
+        assets.insert("sprites/idle.png".to_string(), png);
+        let state_paths = vec![
+            ("idle".to_string(), "sprites/idle.png".to_string()),
+            ("holding".to_string(), "sprites/holding.png".to_string()),
+            ("zipping".to_string(), "sprites/holding.png".to_string()),
+            ("scanning_ocr".to_string(), "sprites/holding.png".to_string()),
+            ("organizing".to_string(), "sprites/holding.png".to_string()),
+        ];
+        let pack = SpriteSheetPack::from_manifest_assets(
+            "dedup-test".to_string(),
+            true,
+            &state_paths,
+            &assets,
+        )
+        .expect("decode");
+        assert_eq!(pack.sprite_count(), 5);
+        assert_eq!(pack.unique_texture_count(), 2);
+        assert!(pack.resolve_sprite("climb_2").is_some());
+        assert!(pack.resolve_sprite("celebrate").is_some());
     }
 }

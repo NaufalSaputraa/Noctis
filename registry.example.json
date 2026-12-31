@@ -5,27 +5,27 @@
       "id": "noctis",
       "name": "Noctis",
       "author": "NaufalSaputraa",
-      "version": "1.0.0",
-      "description": "Chibi cyber cat — cute & playful (12 pose animasi penuh).",
+      "version": "1.1.0",
+      "description": "Chibi cyber cat — cute & playful (24 pose animasi penuh).",
       "accent_hex": "#6366F1",
       "tags": ["Cute"],
-      "pose_count": 12,
-      "size_kb": 820,
+      "pose_count": 24,
+      "size_kb": 1562,
       "download_url": "https://raw.githubusercontent.com/NaufalSaputraa/Noctis/main/assets/default-pet/noctis.petpack",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      "sha256": "5e0ad6fbf7dcc41857d6e65a141f8854cf6bdbfdba5c36095f476dba50cde4ad"
     },
     {
       "id": "selene",
       "name": "Selene",
       "author": "NaufalSaputraa",
-      "version": "1.0.0",
-      "description": "Celestial moon maiden — graceful & serene (12 pose animasi penuh).",
+      "version": "1.1.0",
+      "description": "Celestial moon maiden — graceful & serene (24 pose animasi penuh).",
       "accent_hex": "#A78BFA",
       "tags": ["Elegant"],
-      "pose_count": 12,
-      "size_kb": 1150,
+      "pose_count": 24,
+      "size_kb": 2047,
       "download_url": "https://raw.githubusercontent.com/NaufalSaputraa/Noctis/main/assets/packs/selene.petpack",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      "sha256": "f2dd0822a9b73e0c7aff7584db7a2b9371ce8e620ce74af71363eecc543ed479"
     },
     {
       "id": "shimeji-sample",

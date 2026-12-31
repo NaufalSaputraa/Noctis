@@ -294,6 +294,7 @@ struct DaemonState {
     msg_taskbar_created: u32,
     msg_activate_instance: u32,
     next_pet_seq: u64,
+    pack_paths: HashMap<String, PathBuf>,
     pack_cache: HashMap<String, Arc<SpriteSheetPack>>,
     installed_packs: Vec<InstalledPackInfo>,
 }
@@ -511,9 +512,48 @@ impl DaemonState {
 
     fn reload_packs(&mut self) {
         let data_dir = logging::resolve_data_dir();
-        let (cache, list) = discover_and_load_packs(&data_dir);
-        self.pack_cache = cache;
+        let (paths, list) = discover_pack_catalog(&data_dir);
+        self.pack_paths = paths;
         self.installed_packs = list;
+        self.evict_unused_packs();
+    }
+
+    fn ensure_pack_loaded(&mut self, pack_id: &str) -> Option<Arc<SpriteSheetPack>> {
+        let effective_id = if self.pack_paths.contains_key(pack_id) {
+            pack_id
+        } else if pack_id == "cyber-neko-indigo" && self.pack_paths.contains_key("noctis") {
+            "noctis"
+        } else {
+            return None;
+        };
+        if let Some(cached) = self.pack_cache.get(effective_id) {
+            return Some(Arc::clone(cached));
+        }
+        let path = self.pack_paths.get(effective_id)?.clone();
+        let loaded = load_sprite_pack_from_path(&path)?;
+        let arc = Arc::new(loaded);
+        self.pack_cache.insert(effective_id.to_string(), Arc::clone(&arc));
+        Some(arc)
+    }
+
+    fn evict_unused_packs(&mut self) {
+        let active_ids: std::collections::HashSet<String> = self
+            .pets
+            .iter()
+            .map(|p| {
+                if p.profile.pack_id == "cyber-neko-indigo" {
+                    "noctis".to_string()
+                } else {
+                    p.profile.pack_id.clone()
+                }
+            })
+            .collect();
+        let before = self.pack_cache.len();
+        self.pack_cache.retain(|id, _| active_ids.contains(id));
+        let evicted = before.saturating_sub(self.pack_cache.len());
+        if evicted > 0 {
+            tracing::info!("Evicted {evicted} unused sprite pack(s) from RAM cache");
+        }
     }
 
     fn spawn_pet(
@@ -529,13 +569,7 @@ impl DaemonState {
         let seq = self.next_pet_seq;
         let resolved_pack_id = pack_id
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if self.pack_cache.contains_key("noctis") {
-                    "noctis".to_string()
-                } else {
-                    "cyber-neko-indigo".to_string()
-                }
-            });
+            .unwrap_or_else(|| "noctis".to_string());
         let profile = PetProfile {
             id: format!("pet-{seq}"),
             name: name.unwrap_or_else(|| format!("Companion #{seq}")),
@@ -565,7 +599,7 @@ impl DaemonState {
             scaled_px,
             self.pets.len(),
         );
-        let sprite_pack = Self::resolve_sprite_pack(&self.pack_cache, &profile.pack_id);
+        let sprite_pack = self.ensure_pack_loaded(&profile.pack_id);
         let mut entity = PetEntity::spawn(
             profile,
             &self.config,
@@ -595,12 +629,18 @@ impl DaemonState {
         if self.pets.len() == before {
             return Err(format!("pet '{pet_id}' not found"));
         }
+        self.evict_unused_packs();
         self.sync_profiles_to_config();
         self.save_config();
         Ok(())
     }
 
     fn update_pet_profile(&mut self, pet_id: &str, payload: &serde_json::Value) -> Result<(), String> {
+        let mut pack_changed = false;
+        if let Some(pack_id) = payload.get("pack_id").and_then(|v| v.as_str()) {
+            let _ = self.ensure_pack_loaded(pack_id);
+            pack_changed = true;
+        }
         let bounds = &self.bounds;
         let pack_cache = &self.pack_cache;
         let Some(pet) = self.pets.iter_mut().find(|p| p.profile.id == pet_id) else {
@@ -635,6 +675,9 @@ impl DaemonState {
         }
         if let Some(hex) = payload.get("accent_hex").and_then(|v| v.as_str()) {
             pet.profile.accent_hex = hex.to_string();
+        }
+        if pack_changed {
+            self.evict_unused_packs();
         }
         self.sync_profiles_to_config();
         self.save_config();
@@ -1708,6 +1751,17 @@ impl DaemonState {
             let clamped_dt = step.map(|s| s.clamped_dt).unwrap_or(raw_dt.clamp(0.0, 0.05));
             let grounded = step.map(|s| s.grounded).unwrap_or(pet.physics.grounded);
             let in_coyote = step.is_some_and(|s| s.in_coyote_shock);
+            let landed_impact = step.map(|s| s.landed_impact).unwrap_or(0.0);
+            let (outer_min_x, outer_min_y, outer_max_x, _) = self.bounds.union_rect();
+            let at_outer_left_wall = pet.physics.x <= outer_min_x + 4.0;
+            let at_outer_right_wall = pet.physics.x >= outer_max_x - canvas_size - 4.0;
+            let in_no_fly = is_inside_no_fly_zone(
+                &self.config.no_fly_zones,
+                &self.bounds.monitors,
+                my_cx,
+                my_cy,
+            );
+            let allow_playful_autonomy = self.config.preset != "deep_focus" && !in_no_fly;
 
             let fsm_out = pet.fsm.tick(FsmInput {
                 dt: clamped_dt,
@@ -1739,6 +1793,13 @@ impl DaemonState {
                 suppress_coyote,
                 suppress_fade_ghost,
                 suppress_battery_saver,
+                landed_impact,
+                celebrate_trigger: self.celebrate_remaining > 0.0,
+                wellness_nudge_active: self.wellness_nudge_active,
+                allow_playful_autonomy,
+                at_outer_left_wall,
+                at_outer_right_wall,
+                onboarding_wave: self.onboarding_pill_remaining > 0.0,
             });
             pet.just_thrown = false;
             pet.last_fps = fsm_out.target_fps;
@@ -1801,16 +1862,55 @@ impl DaemonState {
                 (0.0, 0.0)
             };
 
+            if fsm_out.state == PetState::WallClimb && fsm_out.climb_vy.abs() > 0.1 {
+                let next_y = (pet.physics.y + fsm_out.climb_vy * clamped_dt).max(outer_min_y + 12.0);
+                if !is_inside_no_fly_zone(
+                    &self.config.no_fly_zones,
+                    &self.bounds.monitors,
+                    my_cx,
+                    next_y + canvas_size * 0.5,
+                ) {
+                    pet.physics.y = next_y;
+                    pet.physics.vy = 0.0;
+                    pet.physics.grounded = false;
+                }
+            } else if fsm_out.state == PetState::EdgePeek {
+                if let Some(peek_right) = fsm_out.peek_edge {
+                    let peek_margin = canvas_size * 0.28;
+                    let target_x = if peek_right {
+                        outer_max_x - canvas_size + peek_margin
+                    } else {
+                        outer_min_x - peek_margin
+                    };
+                    let (px_clamped, py_clamped) = self.bounds.clamp_position_with_peek(
+                        target_x,
+                        pet.physics.y,
+                        canvas_size,
+                        canvas_size,
+                        peek_margin,
+                    );
+                    pet.physics.x = px_clamped;
+                    pet.physics.y = py_clamped;
+                }
+            }
+
             pet.phase += clamped_dt * 1.4;
-            if fsm_out.state == PetState::Wander {
+            if fsm_out.state == PetState::Wander || fsm_out.state == PetState::WallClimb {
                 pet.walk_anim_secs += clamped_dt;
             }
-            let walk_frame_two = ((pet.walk_anim_secs / 0.18) as u32) % 2 == 1;
+            let walk_frame_idx = ((pet.walk_anim_secs / 0.15) as u32) % 4;
+            let climb_frame_two = ((pet.walk_anim_secs / 0.22) as u32) % 2 == 1;
+            let drag_swing_dir = if fsm_out.state == PetState::Dragged {
+                pet.physics.drag_swing_dir()
+            } else {
+                None
+            };
             let drag_tilt = if fsm_out.state == PetState::Dragged {
                 (pet.physics.vx / 1400.0).clamp(-0.18, 0.18)
             } else {
                 0.0
             };
+            let facing_right = drag_swing_dir.unwrap_or(fsm_out.facing_right);
             if self.active_job.is_some() {
                 self.action_phase += clamped_dt;
             }
@@ -1824,7 +1924,7 @@ impl DaemonState {
             let accent_rgba = parse_hex_rgba(&pet.profile.accent_hex, 0xFF);
             let pose = RenderPose {
                 phase: pet.phase,
-                facing_right: fsm_out.facing_right,
+                facing_right,
                 squash_x: pet.physics.squash_x.pos,
                 squash_y: pet.physics.squash_y.pos,
                 eye_offset,
@@ -1858,7 +1958,11 @@ impl DaemonState {
                     self.held_item.is_some(),
                     app_kind.is_coding,
                     pet.profile.glasses,
-                    walk_frame_two,
+                    fsm_out.is_blinking,
+                    pet.physics.vy,
+                    drag_swing_dir.is_some(),
+                    walk_frame_idx,
+                    climb_frame_two,
                 );
                 pet.canvas.render_sprite_pose(
                     &sp,
@@ -2428,7 +2532,7 @@ fn main() {
 
     let data_dir = logging::resolve_data_dir();
     let _log_guard = logging::init(&data_dir).ok();
-    tracing::info!("Starting pet-daemon v1.0.0 (Noctis)");
+    tracing::info!("Starting pet-daemon v1.1.0 (Noctis)");
 
     let msg_activate_instance =
         unsafe { RegisterWindowMessageW(w!("PetCompanion_ActivateInstance")) };
@@ -2456,7 +2560,8 @@ fn main() {
 
     let config_path = data_dir.join("config.toml");
     let mut config = load_or_init_config(&config_path);
-    let (pack_cache, installed_packs) = discover_and_load_packs(&data_dir);
+    let (pack_paths, installed_packs) = discover_pack_catalog(&data_dir);
+    let mut pack_cache: HashMap<String, Arc<SpriteSheetPack>> = HashMap::new();
     if config.active_pack_path.is_none() {
         if let Ok(exe_path) = std::env::current_exe() {
             if let Some(dir) = exe_path.parent() {
@@ -2503,6 +2608,21 @@ fn main() {
     for (idx, profile) in config.pets.iter().take(MAX_ACTIVE_PETS).cloned().enumerate() {
         let base_px = physical_canvas_size(config.logical_size, initial_dpi);
         let (sx, sy) = primary_corner_pos(&monitors, base_px, base_px, idx);
+        // Lazy-load ONLY packs referenced by active spawned pets.
+        let effective_id = if pack_paths.contains_key(&profile.pack_id) {
+            profile.pack_id.as_str()
+        } else if profile.pack_id == "cyber-neko-indigo" && pack_paths.contains_key("noctis") {
+            "noctis"
+        } else {
+            ""
+        };
+        if !effective_id.is_empty() && !pack_cache.contains_key(effective_id) {
+            if let Some(path) = pack_paths.get(effective_id) {
+                if let Some(loaded) = load_sprite_pack_from_path(path) {
+                    pack_cache.insert(effective_id.to_string(), Arc::new(loaded));
+                }
+            }
+        }
         let sprite_pack = DaemonState::resolve_sprite_pack(&pack_cache, &profile.pack_id);
         match PetEntity::spawn(
             profile,
@@ -2647,6 +2767,7 @@ fn main() {
             msg_taskbar_created,
             msg_activate_instance,
             next_pet_seq,
+            pack_paths,
             pack_cache,
             installed_packs,
         };
@@ -2679,10 +2800,10 @@ fn main() {
     tracing::info!("pet-daemon exited cleanly");
 }
 
-fn discover_and_load_packs(
+fn discover_pack_catalog(
     data_dir: &Path,
-) -> (HashMap<String, Arc<SpriteSheetPack>>, Vec<InstalledPackInfo>) {
-    let mut cache: HashMap<String, Arc<SpriteSheetPack>> = HashMap::new();
+) -> (HashMap<String, PathBuf>, Vec<InstalledPackInfo>) {
+    let mut paths_map: HashMap<String, PathBuf> = HashMap::new();
     let mut list: Vec<InstalledPackInfo> = Vec::new();
     let mut scan_dirs: Vec<(PathBuf, bool)> = Vec::new();
 
@@ -2717,32 +2838,20 @@ fn discover_and_load_packs(
             match load_petpack_or_fallback(&path) {
                 PackLoadOutcome::Loaded(pack) => {
                     let id = pack.manifest.pack.id.clone();
-                    if cache.contains_key(&id) {
+                    if paths_map.contains_key(&id) {
                         continue;
                     }
                     if pack.manifest.pack.render_mode == RenderMode::SpriteSheet {
-                        match decode_loaded_sprite_pack(&pack) {
-                            Ok(sprite_pack) => {
-                                tracing::info!(
-                                    "Loaded sprite pack '{}' ({} sprites) from {:?}",
-                                    id,
-                                    sprite_pack.sprite_count(),
-                                    path
-                                );
-                                cache.insert(id.clone(), Arc::new(sprite_pack));
-                                list.push(InstalledPackInfo {
-                                    id,
-                                    name: pack.manifest.pack.name.clone(),
-                                    author: pack.manifest.pack.author.clone(),
-                                    description: pack.manifest.pack.description.clone(),
-                                    accent_hex: pack.manifest.canvas.rim_outline_color.clone(),
-                                    is_builtin,
-                                });
-                            }
-                            Err(err) => {
-                                tracing::warn!("Failed to decode sprite pack {:?}: {err}", path);
-                            }
-                        }
+                        tracing::info!("Indexed sprite pack '{}' (lazy) from {:?}", id, path);
+                        paths_map.insert(id.clone(), path);
+                        list.push(InstalledPackInfo {
+                            id,
+                            name: pack.manifest.pack.name.clone(),
+                            author: pack.manifest.pack.author.clone(),
+                            description: pack.manifest.pack.description.clone(),
+                            accent_hex: pack.manifest.canvas.rim_outline_color.clone(),
+                            is_builtin,
+                        });
                     }
                 }
                 PackLoadOutcome::FallbackDefault { reason } => {
@@ -2759,37 +2868,64 @@ fn discover_and_load_packs(
         _ => (3, p.name.clone()),
     });
 
-    (cache, list)
+    (paths_map, list)
+}
+
+fn load_sprite_pack_from_path(path: &Path) -> Option<SpriteSheetPack> {
+    match load_petpack_or_fallback(path) {
+        PackLoadOutcome::Loaded(pack) => match decode_loaded_sprite_pack(&pack) {
+            Ok(sp) => {
+                tracing::info!(
+                    "Lazy-loaded sprite pack '{}' ({} states, {} unique textures) from {:?}",
+                    pack.manifest.pack.id,
+                    sp.sprite_count(),
+                    sp.unique_texture_count(),
+                    path
+                );
+                Some(sp)
+            }
+            Err(err) => {
+                tracing::warn!("Failed to decode sprite pack {:?}: {err}", path);
+                None
+            }
+        },
+        PackLoadOutcome::FallbackDefault { reason } => {
+            tracing::warn!("Rejected .petpack {:?}: {reason}", path);
+            None
+        }
+    }
 }
 
 fn decode_loaded_sprite_pack(pack: &LoadedPetPack) -> Result<SpriteSheetPack, String> {
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut state_paths: Vec<(String, String)> = Vec::new();
     for (state_name, spec) in &pack.manifest.states {
         if let Some(body_path) = spec.body.as_deref() {
-            if let Some(bytes) = pack.assets.get(body_path) {
-                entries.push((state_name.clone(), bytes.clone()));
-            }
+            state_paths.push((state_name.clone(), body_path.to_string()));
         }
     }
-    if entries.is_empty() {
-        if let Some(bytes) = pack.assets.get("preview.png") {
-            entries.push(("idle".to_string(), bytes.clone()));
-        }
+    if state_paths.is_empty() && pack.assets.contains_key("preview.png") {
+        state_paths.push(("idle".to_string(), "preview.png".to_string()));
     }
-    SpriteSheetPack::from_png_entries(
+    SpriteSheetPack::from_manifest_assets(
         pack.manifest.pack.id.clone(),
         pack.manifest.canvas.auto_flip_x,
-        &entries,
+        &state_paths,
+        &pack.assets,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn map_state_to_sprite_key(
     state: PetState,
     active_job: Option<ActiveJobKind>,
     has_held_item: bool,
     is_coding: bool,
     glasses: bool,
-    walk_frame_two: bool,
+    is_blinking: bool,
+    vy: f32,
+    is_drag_swinging: bool,
+    walk_frame_idx: u32,
+    climb_frame_two: bool,
 ) -> &'static str {
     if let Some(job) = active_job {
         return match job {
@@ -2803,19 +2939,44 @@ fn map_state_to_sprite_key(
         PetState::FileDropHover => "holding",
         PetState::Compressing => "compress_stomp",
         PetState::Zipping | PetState::ScanningOcr | PetState::Organizing => "holding",
-        PetState::CoyoteShock | PetState::Falling | PetState::Thrown => "coyote_shock",
-        PetState::Dragged => "dragged",
-        PetState::VibingMusic => "vibing_music",
-        PetState::BeingPetted | PetState::Greeting => "petted",
-        PetState::PerchOnWindow => "perch",
-        PetState::Nap => "sleep",
-        PetState::Wander => {
-            if walk_frame_two {
-                "walk_2"
+        PetState::CoyoteShock => "coyote_shock",
+        PetState::Falling | PetState::Thrown => {
+            if vy < -80.0 {
+                "jump"
             } else {
-                "walk_1"
+                "coyote_shock"
             }
         }
+        PetState::LandSquish => "land_squish",
+        PetState::Celebrate => "celebrate",
+        PetState::Dragged => {
+            if is_drag_swinging {
+                "drag_swing"
+            } else {
+                "dragged"
+            }
+        }
+        PetState::VibingMusic => "vibing_music",
+        PetState::BeingPetted => "petted",
+        PetState::Greeting => "wave",
+        PetState::Stretch => "stretch",
+        PetState::WallClimb => {
+            if climb_frame_two {
+                "climb_2"
+            } else {
+                "climb_1"
+            }
+        }
+        PetState::EdgePeek => "peek",
+        PetState::PerchOnWindow => "perch",
+        PetState::Nap => "sleep",
+        PetState::Wander => match walk_frame_idx % 4 {
+            0 => "walk_1",
+            1 => "walk_2",
+            2 => "walk_3",
+            _ => "walk_4",
+        },
+        PetState::Idle if is_blinking => "idle_blink",
         PetState::Idle if is_coding || glasses => "coding_buddy",
         _ if has_held_item => "holding",
         _ => "idle",

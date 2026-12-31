@@ -124,6 +124,24 @@ impl WorldBounds {
         (cx, cy, hit_wall_x, hit_floor_y)
     }
 
+    /// Clamps `(x, y)` allowing bounded off-screen horizontal clip (`<= peek_margin`)
+    /// strictly at the outer virtual-desktop edges (for `EdgePeek`).
+    pub fn clamp_position_with_peek(
+        &self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        peek_margin: f32,
+    ) -> (f32, f32) {
+        let (min_x, min_y, max_x, max_y) = self.union_rect();
+        let margin = peek_margin.max(0.0);
+        let min_left = min_x - margin;
+        let max_left = (max_x - width + margin).max(min_left);
+        let max_top = (max_y - height).max(min_y);
+        (x.clamp(min_left, max_left), y.clamp(min_y, max_top))
+    }
+
     /// Recovers pet position back inside active monitors after `WM_DISPLAYCHANGE`.
     pub fn pull_into_active_monitors(&self, x: f32, y: f32, width: f32, height: f32) -> (f32, f32) {
         let cx = x + width * 0.5;
@@ -256,6 +274,58 @@ pub struct PhysicsStepResult {
     pub moved: bool,
 }
 
+/// EMA-smoothed drag swing detector with hysteresis (`enter |vx| > 95`, `exit |vx| < 35`, min-hold 80 ms).
+#[derive(Debug, Clone, Default)]
+pub struct DragSwingState {
+    pub ema_vx: f32,
+    swing_dir: Option<bool>,
+    hold_secs: f32,
+}
+
+impl DragSwingState {
+    pub fn reset(&mut self) {
+        self.ema_vx = 0.0;
+        self.swing_dir = None;
+        self.hold_secs = 0.0;
+    }
+
+    pub fn update(&mut self, inst_vx: f32, dt: f32) -> Option<bool> {
+        const ALPHA: f32 = 0.28;
+        const ENTER_SPEED: f32 = 95.0;
+        const EXIT_SPEED: f32 = 35.0;
+        const MIN_HOLD_SECS: f32 = 0.08;
+
+        self.ema_vx += ALPHA * (inst_vx - self.ema_vx);
+        self.hold_secs += dt.max(0.0);
+
+        match self.swing_dir {
+            None => {
+                if self.ema_vx.abs() > ENTER_SPEED {
+                    self.swing_dir = Some(self.ema_vx > 0.0);
+                    self.hold_secs = 0.0;
+                }
+            }
+            Some(dir) => {
+                let speed = self.ema_vx.abs();
+                if self.hold_secs >= MIN_HOLD_SECS {
+                    if speed < EXIT_SPEED {
+                        self.swing_dir = None;
+                        self.hold_secs = 0.0;
+                    } else if speed > ENTER_SPEED && (self.ema_vx > 0.0) != dir {
+                        self.swing_dir = Some(self.ema_vx > 0.0);
+                        self.hold_secs = 0.0;
+                    }
+                }
+            }
+        }
+        self.swing_dir
+    }
+
+    pub fn dir(&self) -> Option<bool> {
+        self.swing_dir
+    }
+}
+
 /// Complete 2D pet physics state with Coyote Time, lift-up bounce, and secondary springs.
 #[derive(Debug, Clone)]
 pub struct PetPhysics {
@@ -273,6 +343,7 @@ pub struct PetPhysics {
     pub ear_spring: DampedSpring,
     pub tail_spring: DampedSpring,
     pub drag: DragTracker,
+    pub drag_swing: DragSwingState,
 }
 
 impl PetPhysics {
@@ -292,7 +363,12 @@ impl PetPhysics {
             ear_spring: DampedSpring::new(0.0),
             tail_spring: DampedSpring::new(0.0),
             drag: DragTracker::default(),
+            drag_swing: DragSwingState::default(),
         }
+    }
+
+    pub fn drag_swing_dir(&self) -> Option<bool> {
+        self.drag_swing.dir()
     }
 
     pub fn speed(&self) -> f32 {
@@ -301,6 +377,7 @@ impl PetPhysics {
 
     pub fn start_drag(&mut self, x: f32, y: f32) {
         self.drag.begin(x, y);
+        self.drag_swing.reset();
         self.vx = 0.0;
         self.vy = 0.0;
         self.grounded = false;
@@ -311,12 +388,16 @@ impl PetPhysics {
 
     pub fn update_drag(&mut self, x: f32, y: f32, raw_dt: f32) {
         let dt = raw_dt.clamp(0.0, MAX_DT_SEC);
+        let inst_vx = if dt > 0.0005 { (x - self.x) / dt } else { 0.0 };
+        self.drag_swing.update(inst_vx, dt);
+        self.vx = self.drag_swing.ema_vx;
         self.drag.record(x, y, dt);
         self.x = x;
         self.y = y;
     }
 
     pub fn release_drag(&mut self, snap_floor: Option<FloorSurface>, canvas_size: f32) -> (f32, f32) {
+        self.drag_swing.reset();
         let (vx, vy) = self.drag.release_velocity(self.config.max_throw_speed);
         self.vx = vx;
         self.vy = vy;
@@ -672,5 +753,64 @@ mod tests {
         let (vx, vy) = drag.release_velocity(1400.0);
         let speed = (vx * vx + vy * vy).sqrt();
         assert!(speed <= 1400.5);
+    }
+
+    #[test]
+    fn drag_swing_ema_and_hysteresis_prevent_jitter() {
+        let mut swing = DragSwingState::default();
+        // Low velocity stays neutral.
+        assert_eq!(swing.update(50.0, 0.02), None);
+        // Sustained fast drag right enters swinging right (> 95).
+        let mut entered = None;
+        for _ in 0..8 {
+            entered = swing.update(260.0, 0.02);
+        }
+        assert_eq!(entered, Some(true));
+        // Briefly dipping to zero stays held during min-hold (80 ms).
+        assert_eq!(swing.update(0.0, 0.02), Some(true));
+        // Once velocity decays below 35 and hold >= 80 ms, exits back to neutral.
+        let mut exited = Some(true);
+        for _ in 0..20 {
+            exited = swing.update(0.0, 0.02);
+        }
+        assert_eq!(exited, None);
+    }
+
+    #[test]
+    fn clamp_position_with_peek_allows_bounded_outer_clip_on_negative_monitor() {
+        let bounds = WorldBounds::new(vec![
+            MonitorInfo {
+                id: "L".to_string(),
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                work_x: -1920,
+                work_y: 0,
+                work_width: 1920,
+                work_height: 1080,
+                dpi_x: 96,
+                dpi_y: 96,
+                is_primary: false,
+            },
+            MonitorInfo {
+                id: "P".to_string(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                work_x: 0,
+                work_y: 0,
+                work_width: 1920,
+                work_height: 1080,
+                dpi_x: 96,
+                dpi_y: 96,
+                is_primary: true,
+            },
+        ]);
+        let (lx, _) = bounds.clamp_position_with_peek(-2100.0, 400.0, 160.0, 160.0, 48.0);
+        assert_eq!(lx, -1968.0);
+        let (rx, _) = bounds.clamp_position_with_peek(2000.0, 400.0, 160.0, 160.0, 48.0);
+        assert_eq!(rx, 1808.0);
     }
 }

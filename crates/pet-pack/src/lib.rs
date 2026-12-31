@@ -217,17 +217,29 @@ fps = 4
                     assert!(pack.manifest.canvas.auto_flip_x);
                     for req in [
                         "idle",
-                        "vibing_music",
-                        "coyote_shock",
-                        "holding",
+                        "idle_blink",
                         "walk_1",
                         "walk_2",
+                        "walk_3",
+                        "walk_4",
+                        "wave",
                         "sleep",
                         "dragged",
+                        "drag_swing",
                         "petted",
+                        "vibing_music",
                         "coding_buddy",
+                        "celebrate",
+                        "coyote_shock",
+                        "jump",
+                        "land_squish",
+                        "holding",
                         "compress_stomp",
                         "perch",
+                        "stretch",
+                        "peek",
+                        "climb_1",
+                        "climb_2",
                     ] {
                         let st = pack.manifest.resolve_state(req).expect("state exists");
                         let body = st.body.as_deref().expect("body path");

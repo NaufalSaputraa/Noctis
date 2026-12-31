@@ -181,23 +181,35 @@ impl PackManifest {
     /// mandated by `PROJECT_BRIEF.md` Section 5.
     pub fn resolve_state(&self, state_name: &str) -> Option<&StateSpec> {
         let chain: &[&str] = match state_name {
+            "idle_blink" => &["idle_blink", "idle"],
             "walk_1" => &["walk_1", "walk", "idle"],
             "walk_2" => &["walk_2", "walk_1", "walk", "idle"],
+            "walk_3" => &["walk_3", "walk_1", "walk", "idle"],
+            "walk_4" => &["walk_4", "walk_2", "walk_1", "walk", "idle"],
             "walk" => &["walk", "walk_1", "idle"],
+            "wave" => &["wave", "petted", "idle"],
             "sleep" => &["sleep", "idle"],
+            "drag_swing" => &["drag_swing", "dragged", "coyote_shock", "fall", "idle"],
             "dragged" => &["dragged", "coyote_shock", "fall", "idle"],
             "petted" => &["petted", "vibing_music", "idle"],
             "vibing_music" => &["vibing_music", "idle"],
             "coding_buddy" => &["coding_buddy", "idle"],
+            "celebrate" => &["celebrate", "wave", "petted", "vibing_music", "idle"],
             "night_owl" => &["night_owl", "idle"],
             "cinema_ghost" => &["cinema_ghost", "idle"],
             "coyote_shock" => &["coyote_shock", "fall", "idle"],
             "fall" => &["fall", "coyote_shock", "idle"],
+            "jump" => &["jump", "coyote_shock", "fall", "idle"],
+            "land_squish" => &["land_squish", "idle"],
             "compress_stomp" => &["compress_stomp", "holding", "idle"],
             "holding" | "file_drop_hover" | "zipping" | "scanning_ocr" | "organizing" => {
                 &[state_name, "holding", "idle"]
             }
             "perch" => &["perch", "idle"],
+            "stretch" => &["stretch", "idle"],
+            "peek" => &["peek", "idle"],
+            "climb_1" => &["climb_1", "perch", "idle"],
+            "climb_2" => &["climb_2", "climb_1", "perch", "idle"],
             other => &[other, "idle"],
         };
         for name in chain {
