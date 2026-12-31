@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/NaufalSaputraa/Noctis/releases/download/v1.1.0/Noctis-v1.1.0-x64-portable.zip",
-      "hash": "REPLACE_WITH_SHA256"
+      "hash": "2584f89f196d7b5b5cea2088a0f6423bf9d3b94f6c3757f333a15ceddcb075cf"
     }
   },
   "bin": "pet-daemon.exe",

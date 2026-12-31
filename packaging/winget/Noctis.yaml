@@ -14,6 +14,6 @@ Installers:
       - RelativeFilePath: pet-daemon.exe
         PortableCommandAlias: noctis
     InstallerUrl: https://github.com/NaufalSaputraa/Noctis/releases/download/v1.1.0/Noctis-v1.1.0-x64-portable.zip
-    InstallerSha256: REPLACE_WITH_SHA256
+    InstallerSha256: 2584F89F196D7B5B5CEA2088A0F6423BF9D3B94F6C3757F333A15CEDDCB075CF
 ManifestType: singleton
 ManifestVersion: 1.6.0
