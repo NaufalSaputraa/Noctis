@@ -1,0 +1,45 @@
+name: CI (Windows)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Build pet-settings frontend
+        working-directory: apps/pet-settings
+        run: npm ci && npm run build
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace -- -D warnings
+
+      - name: Workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release -p pet-daemon -p pet-settings
+
+      - name: Run smoke test
+        shell: pwsh
+        run: |
+          $exe = "target/release/pet-daemon.exe"
+          & $exe --smoke-test | Tee-Object -Variable out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $json = $out | ConvertFrom-Json
+          if ($json.gdi_delta -ne 0) { throw "GDI leak detected: $($json.gdi_delta)" }

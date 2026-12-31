@@ -1,0 +1,28 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Noctis Control Studio",
+  "version": "1.0.0",
+  "identifier": "com.naansa.noctis",
+  "build": {
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Noctis Control Studio",
+        "width": 960,
+        "height": 640,
+        "minWidth": 860,
+        "minHeight": 580,
+        "resizable": true,
+        "backgroundColor": "#070B19"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": false
+  }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "pet-converter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+image.workspace = true
+windows.workspace = true
+zip.workspace = true

@@ -1,0 +1,611 @@
+use pet_core::{Personality, PetExpression};
+
+/// Literal background utility animations driven by `pet-converter` / WinRT OCR (v0.9.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveJobKind {
+    Compressing,
+    Zipping,
+    ScanningOcr,
+    Organizing,
+}
+
+/// Priority HFSM states (P0–P4) with Greeting, RareQuirk (v0.7), & literal job poses (v0.9.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PetState {
+    // P0: Stealth freeze (fullscreen game/app)
+    StealthFreeze,
+    // P1: Direct user interaction & active tactile jobs
+    Dragged,
+    FileDropHover,
+    Compressing,
+    Zipping,
+    ScanningOcr,
+    Organizing,
+    CoyoteShock,
+    Thrown,
+    Falling,
+    BeingPetted,
+    // P3: Context mirror / gentle anti-distraction
+    CinemaGhost,
+    VibingMusic,
+    // P4: Autonomous ambient states & multi-pet interactions
+    Greeting,
+    RareQuirk,
+    PerchOnWindow,
+    Wander,
+    Idle,
+    Nap,
+}
+
+impl PetState {
+    pub fn priority_tier(self) -> u8 {
+        match self {
+            Self::StealthFreeze => 0,
+            Self::Dragged
+            | Self::FileDropHover
+            | Self::Compressing
+            | Self::Zipping
+            | Self::ScanningOcr
+            | Self::Organizing
+            | Self::CoyoteShock
+            | Self::Thrown
+            | Self::Falling
+            | Self::BeingPetted => 1,
+            Self::CinemaGhost | Self::VibingMusic => 3,
+            Self::Greeting
+            | Self::RareQuirk
+            | Self::PerchOnWindow
+            | Self::Wander
+            | Self::Idle
+            | Self::Nap => 4,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StealthFreeze => "Stealth Freeze",
+            Self::Dragged => "Dragged",
+            Self::FileDropHover => "File Drop Hover",
+            Self::Compressing => "Compressing",
+            Self::Zipping => "Zipping",
+            Self::ScanningOcr => "Scanning OCR",
+            Self::Organizing => "Organizing",
+            Self::CoyoteShock => "Coyote Shock",
+            Self::Thrown => "Thrown",
+            Self::Falling => "Falling",
+            Self::BeingPetted => "Being Petted",
+            Self::CinemaGhost => "Cinema Ghost",
+            Self::VibingMusic => "Vibing Music",
+            Self::Greeting => "Greeting",
+            Self::RareQuirk => "Rare Quirk",
+            Self::PerchOnWindow => "Perched",
+            Self::Wander => "Wandering",
+            Self::Idle => "Idle",
+            Self::Nap => "Nap",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FsmInput {
+    pub dt: f32,
+    pub grounded: bool,
+    pub in_coyote_shock: bool,
+    pub speed: f32,
+    pub dragging: bool,
+    pub just_thrown: bool,
+    pub cursor_on_body: bool,
+    pub file_drop_hover: bool,
+    pub active_job: Option<ActiveJobKind>,
+    pub cursor_delta_x: f32,
+    pub cursor_delta_y: f32,
+    pub perched_on_window: bool,
+    pub reduced_motion: bool,
+    pub fullscreen_active: bool,
+    pub media_playing: bool,
+    pub audio_peak: f32,
+    pub foreground_is_video: bool,
+    pub foreground_is_reader: bool,
+    pub user_idle_secs: f32,
+    pub cursor_approach_speed: f32,
+    pub battery_saver: bool,
+    pub battery_percent: Option<u8>,
+    pub personality: Personality,
+    pub nearby_pet: bool,
+    pub suppress_stealth: bool,
+    pub suppress_cinema: bool,
+    pub suppress_coyote: bool,
+    pub suppress_fade_ghost: bool,
+    pub suppress_battery_saver: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FsmOutput {
+    pub state: PetState,
+    pub priority_tier: u8,
+    pub expression: PetExpression,
+    pub show_exclamation: bool,
+    pub show_headphones: bool,
+    pub show_greeting: bool,
+    pub rare_quirk_phase: f32,
+    pub head_bob: f32,
+    pub opacity: f32,
+    pub force_click_through: bool,
+    pub should_hide: bool,
+    pub target_fps: u32,
+    pub timer_interval_ms: u32,
+    pub wander_vx: f32,
+    pub facing_right: bool,
+    pub walk_cycle: f32,
+}
+
+const STEALTH_RECOVERY_SEC: f32 = 2.0;
+const CINEMA_IDLE_THRESHOLD_SEC: f32 = 8.0;
+const NAP_IDLE_THRESHOLD_SEC: f32 = 300.0;
+const APPROACH_GHOST_SPEED: f32 = 650.0;
+
+/// Full Priority HFSM (P0–P4) with hover wake-up, stealth freeze, anti-distraction modes,
+/// audio vibe, multi-pet greeting, rare idle quirks (1–2%), battery saver, and reduced motion.
+#[derive(Debug, Clone)]
+pub struct PetFsm {
+    state: PetState,
+    state_timer: f32,
+    wander_duration: f32,
+    idle_duration: f32,
+    facing_right: bool,
+    walk_cycle: f32,
+    pet_energy: f32,
+    thrown_timer: f32,
+    stealth_recovery_remaining: f32,
+    was_stealth: bool,
+    current_opacity: f32,
+    greeting_cooldown: f32,
+    greeting_remaining: f32,
+    quirk_remaining: f32,
+    nod_sign: i8,
+    nod_reversals: u8,
+    nod_window_secs: f32,
+    rng_state: u64,
+}
+
+impl Default for PetFsm {
+    fn default() -> Self {
+        Self::with_seed(0x9E37_79B9_7F4A_7C15)
+    }
+}
+
+impl PetFsm {
+    pub fn with_seed(seed: u64) -> Self {
+        Self {
+            state: PetState::Idle,
+            state_timer: 0.0,
+            wander_duration: 3.5,
+            idle_duration: 5.5,
+            facing_right: true,
+            walk_cycle: 0.0,
+            pet_energy: 0.0,
+            thrown_timer: 0.0,
+            stealth_recovery_remaining: 0.0,
+            was_stealth: false,
+            current_opacity: 1.0,
+            greeting_cooldown: 0.0,
+            greeting_remaining: 0.0,
+            quirk_remaining: 0.0,
+            nod_sign: 0,
+            nod_reversals: 0,
+            nod_window_secs: 0.0,
+            rng_state: seed.max(1),
+        }
+    }
+
+    pub fn state(&self) -> PetState {
+        self.state
+    }
+
+    pub fn set_facing_right(&mut self, facing_right: bool) {
+        self.facing_right = facing_right;
+    }
+
+    fn next_rand_unit(&mut self) -> f32 {
+        // Fast deterministic LCG (no extra crate dependency).
+        self.rng_state = self
+            .rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.rng_state >> 40) as f32) / ((1u64 << 24) as f32)
+    }
+
+    pub fn tick(&mut self, input: FsmInput) -> FsmOutput {
+        let dt = input.dt.max(0.0);
+        self.state_timer += dt;
+        self.greeting_cooldown = (self.greeting_cooldown - dt).max(0.0);
+
+        // P0: STEALTH_FREEZE (fullscreen game/app) with 2.0s recovery cooldown after exit.
+        if input.fullscreen_active && !input.suppress_stealth {
+            self.was_stealth = true;
+            self.stealth_recovery_remaining = STEALTH_RECOVERY_SEC;
+            self.state = PetState::StealthFreeze;
+            return FsmOutput {
+                state: PetState::StealthFreeze,
+                priority_tier: 0,
+                expression: PetExpression::Normal,
+                show_exclamation: false,
+                show_headphones: false,
+                show_greeting: false,
+                rare_quirk_phase: 0.0,
+                head_bob: 0.0,
+                opacity: 0.0,
+                force_click_through: true,
+                should_hide: true,
+                target_fps: 0,
+                timer_interval_ms: 1000,
+                wander_vx: 0.0,
+                facing_right: self.facing_right,
+                walk_cycle: self.walk_cycle,
+            };
+        }
+        if self.was_stealth {
+            self.stealth_recovery_remaining = (self.stealth_recovery_remaining - dt).max(0.0);
+            if self.stealth_recovery_remaining > 0.0 && !input.suppress_stealth {
+                self.state = PetState::StealthFreeze;
+                return FsmOutput {
+                    state: PetState::StealthFreeze,
+                    priority_tier: 0,
+                    expression: PetExpression::Normal,
+                    show_exclamation: false,
+                    show_headphones: false,
+                    show_greeting: false,
+                    rare_quirk_phase: 0.0,
+                    head_bob: 0.0,
+                    opacity: 0.0,
+                    force_click_through: true,
+                    should_hide: true,
+                    target_fps: 0,
+                    timer_interval_ms: 250,
+                    wander_vx: 0.0,
+                    facing_right: self.facing_right,
+                    walk_cycle: self.walk_cycle,
+                };
+            }
+            self.was_stealth = false;
+        }
+
+        // Responsive adaptive petting energy (1–2 gentle swipes).
+        if input.cursor_on_body && input.cursor_delta_x.abs() > 1.2 {
+            self.pet_energy = (self.pet_energy + input.cursor_delta_x.abs() * 0.055).min(1.6);
+        } else {
+            self.pet_energy = (self.pet_energy - dt * 0.85).max(0.0);
+        }
+
+        // Oh, Nika!-inspired "Mouse Nod-Twice" gesture (zero hooks, cursor delta polling).
+        if input.cursor_on_body && input.cursor_delta_y.abs() > 3.5 {
+            let sign = if input.cursor_delta_y > 0.0 { 1i8 } else { -1i8 };
+            if self.nod_sign != 0 && self.nod_sign != sign {
+                self.nod_reversals = self.nod_reversals.saturating_add(1);
+                self.nod_window_secs = 0.9;
+                if self.nod_reversals >= 3 && self.greeting_remaining <= 0.0 {
+                    self.greeting_remaining = 1.8;
+                    self.nod_reversals = 0;
+                    self.nod_sign = 0;
+                }
+            }
+            self.nod_sign = sign;
+        } else if self.nod_window_secs > 0.0 {
+            self.nod_window_secs = (self.nod_window_secs - dt).max(0.0);
+            if self.nod_window_secs == 0.0 {
+                self.nod_reversals = 0;
+                self.nod_sign = 0;
+            }
+        }
+
+        if input.just_thrown {
+            self.thrown_timer = 0.6;
+        } else {
+            self.thrown_timer = (self.thrown_timer - dt).max(0.0);
+        }
+
+        // Personality tunes idle/wander tempo cleanly.
+        let (idle_target, wander_speed) = match input.personality {
+            Personality::Shy => (8.0, 38.0),
+            Personality::Chill => (self.idle_duration, 52.0),
+            Personality::Playful => (3.0, 74.0),
+        };
+
+        let mut wander_vx = 0.0_f32;
+        let mut show_exclamation = false;
+        let mut show_headphones = false;
+        let mut show_greeting = false;
+        let mut rare_quirk_phase = 0.0_f32;
+        let mut head_bob = 0.0_f32;
+        let mut target_opacity = 1.0_f32;
+        let mut force_click_through = false;
+        let expression;
+        let mut target_fps;
+
+        let cinema_active = !input.suppress_cinema
+            && input.media_playing
+            && input.foreground_is_video
+            && input.user_idle_secs >= CINEMA_IDLE_THRESHOLD_SEC;
+        let vibe_active = input.media_playing
+            && !cinema_active
+            && (input.audio_peak > 0.02 || !input.foreground_is_video);
+        let fast_approach = !input.suppress_fade_ghost
+            && !input.dragging
+            && !input.cursor_on_body
+            && input.cursor_approach_speed > APPROACH_GHOST_SPEED;
+
+        if input.nearby_pet && self.greeting_cooldown <= 0.0 && input.grounded && !input.dragging {
+            self.greeting_remaining = 2.0;
+            self.greeting_cooldown = 18.0;
+        }
+
+        // Priority order: P1 (Direct) > P3 (Context Mirror) > P4 (Autonomous).
+        if input.dragging {
+            self.state = PetState::Dragged;
+            expression = PetExpression::Normal;
+            target_fps = 60;
+        } else if input.in_coyote_shock && !input.suppress_coyote {
+            self.state = PetState::CoyoteShock;
+            expression = PetExpression::Shock;
+            show_exclamation = true;
+            target_fps = 60;
+        } else if !input.grounded {
+            if self.thrown_timer > 0.0 || input.speed > 260.0 {
+                self.state = PetState::Thrown;
+                expression = if input.speed > 550.0 {
+                    PetExpression::Shock
+                } else {
+                    PetExpression::Normal
+                };
+            } else {
+                self.state = PetState::Falling;
+                expression = PetExpression::Normal;
+            }
+            target_fps = 60;
+        } else if let Some(job) = input.active_job {
+            match job {
+                ActiveJobKind::Compressing => {
+                    self.state = PetState::Compressing;
+                    expression = PetExpression::Normal;
+                    target_fps = 45;
+                }
+                ActiveJobKind::Zipping => {
+                    self.state = PetState::Zipping;
+                    expression = PetExpression::Normal;
+                    target_fps = 45;
+                }
+                ActiveJobKind::ScanningOcr => {
+                    self.state = PetState::ScanningOcr;
+                    expression = PetExpression::Normal;
+                    target_fps = 30;
+                }
+                ActiveJobKind::Organizing => {
+                    self.state = PetState::Organizing;
+                    expression = PetExpression::Happy;
+                    target_fps = 45;
+                }
+            }
+        } else if input.file_drop_hover {
+            self.state = PetState::FileDropHover;
+            expression = PetExpression::Happy;
+            target_fps = 30;
+        } else if self.pet_energy >= 0.35 {
+            self.state = PetState::BeingPetted;
+            expression = PetExpression::Happy;
+            target_fps = 30;
+        } else if cinema_active {
+            self.state = PetState::CinemaGhost;
+            expression = PetExpression::Normal;
+            target_opacity = 0.22;
+            force_click_through = true;
+            target_fps = 4;
+        } else if vibe_active {
+            self.state = PetState::VibingMusic;
+            expression = PetExpression::Happy;
+            show_headphones = true;
+            head_bob = input.audio_peak.clamp(0.0, 1.0);
+            target_fps = 24;
+        } else if self.greeting_remaining > 0.0 {
+            self.greeting_remaining = (self.greeting_remaining - dt).max(0.0);
+            self.state = PetState::Greeting;
+            expression = PetExpression::Happy;
+            show_greeting = true;
+            target_fps = 24;
+        } else if self.quirk_remaining > 0.0 {
+            self.quirk_remaining = (self.quirk_remaining - dt).max(0.0);
+            self.state = PetState::RareQuirk;
+            expression = PetExpression::Happy;
+            rare_quirk_phase = self.quirk_remaining * 6.0;
+            target_fps = 24;
+        } else if input.perched_on_window {
+            self.state = PetState::PerchOnWindow;
+            expression = PetExpression::Normal;
+            target_fps = 24;
+        } else if input.user_idle_secs >= NAP_IDLE_THRESHOLD_SEC {
+            self.state = PetState::Nap;
+            expression = PetExpression::Sleepy;
+            target_fps = 2;
+        } else {
+            match self.state {
+                PetState::Wander => {
+                    if self.state_timer >= self.wander_duration
+                        || input.reduced_motion
+                        || input.foreground_is_reader
+                    {
+                        self.state = PetState::Idle;
+                        self.state_timer = 0.0;
+                        expression = PetExpression::Normal;
+                        target_fps = 4;
+                    } else {
+                        wander_vx = if self.facing_right {
+                            wander_speed
+                        } else {
+                            -wander_speed
+                        };
+                        self.walk_cycle += dt * 7.5;
+                        expression = PetExpression::Normal;
+                        target_fps = 24;
+                    }
+                }
+                PetState::Idle => {
+                    if !input.reduced_motion
+                        && !input.foreground_is_reader
+                        && self.state_timer >= idle_target
+                    {
+                        self.state_timer = 0.0;
+                        // Rare idle quirk: 2% chance when transitioning out of idle.
+                        if self.next_rand_unit() < 0.02 {
+                            self.quirk_remaining = 2.4;
+                            self.state = PetState::RareQuirk;
+                            expression = PetExpression::Happy;
+                            rare_quirk_phase = self.quirk_remaining * 6.0;
+                            target_fps = 24;
+                        } else {
+                            self.state = PetState::Wander;
+                            self.facing_right = !self.facing_right;
+                            wander_vx = if self.facing_right {
+                                wander_speed
+                            } else {
+                                -wander_speed
+                            };
+                            self.walk_cycle += dt * 7.5;
+                            expression = PetExpression::Normal;
+                            target_fps = 24;
+                        }
+                    } else {
+                        expression = PetExpression::Normal;
+                        target_fps = 4;
+                    }
+                }
+                _ => {
+                    self.state = PetState::Idle;
+                    self.state_timer = 0.0;
+                    expression = PetExpression::Normal;
+                    target_fps = 4;
+                }
+            }
+        }
+
+        if input.cursor_on_body && input.grounded && !input.dragging && !cinema_active {
+            target_fps = target_fps.max(30);
+        }
+
+        if fast_approach && !cinema_active {
+            target_opacity = target_opacity.min(0.25);
+            force_click_through = true;
+            target_fps = target_fps.max(24);
+        }
+
+        let fade_rate = if target_opacity < self.current_opacity {
+            10.0
+        } else {
+            4.5
+        };
+        let alpha_step = (fade_rate * dt).clamp(0.0, 1.0);
+        self.current_opacity += (target_opacity - self.current_opacity) * alpha_step;
+        self.current_opacity = self.current_opacity.clamp(0.20, 1.0);
+
+        let low_battery = !input.suppress_battery_saver
+            && (input.battery_saver || input.battery_percent.is_some_and(|p| p < 20));
+        let mut effective_fps = target_fps;
+        if low_battery {
+            head_bob *= 0.3;
+            effective_fps = if self.state == PetState::Idle || self.state == PetState::Nap {
+                2
+            } else {
+                effective_fps.min(15)
+            };
+        }
+        if input.reduced_motion {
+            head_bob = 0.0;
+            effective_fps = if self.state == PetState::Idle || self.state == PetState::Nap {
+                2
+            } else {
+                effective_fps.min(30)
+            };
+        }
+
+        let timer_interval_ms = match effective_fps {
+            0 => 1000,
+            60 => 16,
+            30 => 33,
+            24 => 41,
+            15 => 66,
+            4 => 250,
+            2 => 500,
+            other => (1000 / other.max(1)).max(16),
+        };
+
+        FsmOutput {
+            state: self.state,
+            priority_tier: self.state.priority_tier(),
+            expression,
+            show_exclamation,
+            show_headphones,
+            show_greeting,
+            rare_quirk_phase,
+            head_bob,
+            opacity: self.current_opacity,
+            force_click_through,
+            should_hide: false,
+            target_fps: effective_fps,
+            timer_interval_ms,
+            wander_vx,
+            facing_right: self.facing_right,
+            walk_cycle: self.walk_cycle,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_input() -> FsmInput {
+        FsmInput {
+            dt: 0.016,
+            grounded: true,
+            ..FsmInput::default()
+        }
+    }
+
+    #[test]
+    fn p0_stealth_freeze_hides_and_recovers_after_2_seconds() {
+        let mut fsm = PetFsm::default();
+        let mut fs = base_input();
+        fs.fullscreen_active = true;
+        let out = fsm.tick(fs);
+        assert_eq!(out.state, PetState::StealthFreeze);
+        assert!(out.should_hide);
+
+        let mut exit = base_input();
+        exit.dt = 1.0;
+        assert!(fsm.tick(exit).should_hide);
+        assert!(!fsm.tick(exit).should_hide);
+    }
+
+    #[test]
+    fn hover_wakeup_and_greeting_trigger() {
+        let mut fsm = PetFsm::default();
+        let mut hover = base_input();
+        hover.cursor_on_body = true;
+        assert_eq!(fsm.tick(hover).target_fps, 30);
+
+        let mut meet = base_input();
+        meet.nearby_pet = true;
+        let greeted = fsm.tick(meet);
+        assert_eq!(greeted.state, PetState::Greeting);
+        assert!(greeted.show_greeting);
+    }
+
+    #[test]
+    fn rule_suppression_overrides_stealth_and_cinema() {
+        let mut fsm = PetFsm::default();
+        let mut input = base_input();
+        input.fullscreen_active = true;
+        input.suppress_stealth = true;
+        let out = fsm.tick(input);
+        assert!(!out.should_hide);
+        assert_ne!(out.state, PetState::StealthFreeze);
+    }
+}

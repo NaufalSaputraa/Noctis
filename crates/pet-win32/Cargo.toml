@@ -1,0 +1,13 @@
+[package]
+name = "pet-win32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fontdue.workspace = true
+pet-core.workspace = true
+tiny-skia.workspace = true
+tracing.workspace = true
+windows.workspace = true
+windows-core = "0.58"

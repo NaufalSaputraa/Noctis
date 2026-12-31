@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "packs": [
+    {
+      "id": "noctis",
+      "name": "Noctis",
+      "author": "NaufalSaputraa",
+      "version": "1.0.0",
+      "description": "Chibi cyber cat — cute & playful (12 pose animasi penuh).",
+      "accent_hex": "#6366F1",
+      "tags": ["Cute"],
+      "pose_count": 12,
+      "size_kb": 820,
+      "download_url": "https://raw.githubusercontent.com/NaufalSaputraa/Noctis/main/assets/default-pet/noctis.petpack",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "id": "selene",
+      "name": "Selene",
+      "author": "NaufalSaputraa",
+      "version": "1.0.0",
+      "description": "Celestial moon maiden — graceful & serene (12 pose animasi penuh).",
+      "accent_hex": "#A78BFA",
+      "tags": ["Elegant"],
+      "pose_count": 12,
+      "size_kb": 1150,
+      "download_url": "https://raw.githubusercontent.com/NaufalSaputraa/Noctis/main/assets/packs/selene.petpack",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "id": "shimeji-sample",
+      "name": "Classic Shimeji Sample",
+      "author": "Community",
+      "version": "1.0.0",
+      "description": "Contoh paket komunitas impor Shimeji standar.",
+      "accent_hex": "#38BDF8",
+      "tags": ["Shimeji", "Pixel"],
+      "pose_count": 10,
+      "size_kb": 180,
+      "download_url": "https://raw.githubusercontent.com/NaufalSaputraa/noctis-packs/main/packs/shimeji-sample.petpack",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ]
+}

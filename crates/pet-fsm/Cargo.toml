@@ -1,0 +1,8 @@
+[package]
+name = "pet-fsm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pet-core.workspace = true
