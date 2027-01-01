@@ -1,12 +1,12 @@
 {
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Noctis — ultra-lightweight ambient desktop pet companion for Windows 11",
   "homepage": "https://github.com/NaufalSaputraa/Noctis",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/NaufalSaputraa/Noctis/releases/download/v1.1.0/Noctis-v1.1.0-x64-portable.zip",
-      "hash": "2584f89f196d7b5b5cea2088a0f6423bf9d3b94f6c3757f333a15ceddcb075cf"
+      "url": "https://github.com/NaufalSaputraa/Noctis/releases/download/v1.2.0/Noctis-v1.2.0-x64-portable.zip",
+      "hash": "e78df9702952211be4b631e6fab41f3fedf056c2d2844361fa7d295ade231b30"
     }
   },
   "bin": "pet-daemon.exe",

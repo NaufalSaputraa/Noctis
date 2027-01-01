@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 PackageIdentifier: NaufalSaputraa.Noctis
-PackageVersion: 1.1.0
+PackageVersion: 1.2.0
 PackageLocale: en-US
 Publisher: NaufalSaputraa
 PackageName: Noctis
@@ -11,7 +11,7 @@ Installers:
     InstallerType: inno
     Scope: user
     UpgradeBehavior: install
-    InstallerUrl: https://github.com/NaufalSaputraa/Noctis/releases/download/v1.1.0/Noctis-v1.1.0-x64-setup.exe
-    InstallerSha256: 6C255A1D42928B9D0FDADF59F962AFEBCF6E14EE61279AEA8FB94C137B5ED5F0
+    InstallerUrl: https://github.com/NaufalSaputraa/Noctis/releases/download/v1.2.0/Noctis-v1.2.0-x64-setup.exe
+    InstallerSha256: 04186544C17DA804CA3B7B0E4A91C63465C602419A83933335D52FF02C1D2CA5
 ManifestType: singleton
 ManifestVersion: 1.6.0
