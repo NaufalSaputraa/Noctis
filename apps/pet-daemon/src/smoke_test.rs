@@ -348,7 +348,9 @@ fn verify_converter_security() -> bool {
 
 fn verify_webhook_security() -> bool {
     use std::collections::HashMap;
-    let token = generate_webhook_token().unwrap_or_default();
+    let Ok(token) = generate_webhook_token() else {
+        return false;
+    };
     let body = br#"{"action":"celebrate"}"#;
     let mut h = HashMap::new();
     h.insert("host".to_string(), "127.0.0.1:38471".to_string());

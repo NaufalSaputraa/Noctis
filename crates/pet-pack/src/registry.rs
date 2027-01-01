@@ -97,6 +97,7 @@ pub fn validate_https_url(url: &str) -> Result<(), RegistryError> {
             || ip.is_unspecified()
             || ip.is_unique_local()
             || ip.is_unicast_link_local()
+            || ip.is_multicast()
             || ip.to_ipv4_mapped().is_some_and(|v4| !is_public_ipv4(v4))
         {
             return Err(reject());
@@ -133,14 +134,19 @@ pub fn validate_https_url(url: &str) -> Result<(), RegistryError> {
 }
 
 fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
     !(ip.is_private()
         || ip.is_loopback()
         || ip.is_link_local()
         || ip.is_unspecified()
         || ip.is_broadcast()
         || ip.is_documentation()
-        || ip.octets()[0] == 0
-        || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1])))
+        || ip.is_multicast()
+        || o[0] == 0
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || o[0] >= 240)
 }
 
 fn parse_numeric_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
@@ -372,12 +378,32 @@ pub fn download_and_install_pack(entry: &RegistryEntry, packs_dir: &Path) -> Res
     }
 
     let final_path = packs_dir.join(format!("{safe_id}.petpack"));
-    // Replace only after verification succeeded.
-    let _ = fs::remove_file(&final_path);
-    fs::rename(&temp_path, &final_path).map_err(|e| {
+    // Keep the previously installed pack intact if replacement fails:
+    // move the existing file to a unique backup path, rename the new pack
+    // into place, and restore the backup if the rename fails.
+    let backup_path = if final_path.exists() {
+        let bak = packs_dir.join(format!(
+            ".{safe_id}.{}-{seq}.replace.bak",
+            std::process::id()
+        ));
+        fs::rename(&final_path, &bak).map_err(|e| {
+            let _ = fs::remove_file(&temp_path);
+            RegistryError::Io(e.to_string())
+        })?;
+        Some(bak)
+    } else {
+        None
+    };
+    if let Err(e) = fs::rename(&temp_path, &final_path) {
         let _ = fs::remove_file(&temp_path);
-        RegistryError::Io(e.to_string())
-    })?;
+        if let Some(bak) = backup_path {
+            let _ = fs::rename(&bak, &final_path);
+        }
+        return Err(RegistryError::Io(e.to_string()));
+    }
+    if let Some(bak) = backup_path {
+        let _ = fs::remove_file(&bak);
+    }
     Ok(final_path)
 }
 
@@ -481,6 +507,12 @@ render_mode = "sprite_sheet"
             "https://[::1]/pack.petpack",
             "https://[::ffff:127.0.0.1]/pack.petpack",
             "https://[fe80::1]/pack.petpack",
+            "https://[ff02::1]/pack.petpack",
+            "https://224.0.0.1/pack.petpack",
+            "https://240.0.0.1/pack.petpack",
+            "https://198.18.0.1/pack.petpack",
+            "https://192.0.0.1/pack.petpack",
+            "https://100.64.0.1/pack.petpack",
             "https://cdn.example.com:443@127.0.0.1/pack.petpack",
         ] {
             assert!(validate_https_url(url).is_err(), "must reject {url}");

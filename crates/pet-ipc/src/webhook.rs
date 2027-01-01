@@ -343,11 +343,18 @@ fn handle_connection(
             }
         }
     }
-    // Body is exactly Content-Length bytes; trailing/pipelined bytes are
-    // not part of this request and must not be parsed as JSON.
+    // Body is exactly Content-Length bytes; reject truncated/incomplete bodies
+    // and ignore trailing/pipelined bytes beyond Content-Length.
     let content_len = parse_content_length(&head);
     let body_start = he + 4;
-    let body_end = (body_start + content_len).min(buf.len());
+    let Some(body_end) = body_start.checked_add(content_len) else {
+        write_response(stream, 400, "Bad Request", r#"{"ok":false,"error":"incomplete_body"}"#);
+        return;
+    };
+    if buf.len() < body_end {
+        write_response(stream, 400, "Bad Request", r#"{"ok":false,"error":"incomplete_body"}"#);
+        return;
+    }
     let body = &buf[body_start..body_end];
     let decision = validate_webhook_request(method, path, port, &headers, body, expected_token);
     if let Some(action) = decision.action {
@@ -470,5 +477,33 @@ mod tests {
         stream.read_to_string(&mut resp).expect("read");
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
         assert_eq!(*hits.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn webhook_server_rejects_short_body() {
+        let token = generate_webhook_token().expect("CSPRNG token");
+        let hits = Arc::new(Mutex::new(0usize));
+        let hits_clone = Arc::clone(&hits);
+        let srv = LocalWebhookServer::start(
+            0,
+            token.clone(),
+            Arc::new(move |_| {
+                *hits_clone.lock().unwrap() += 1;
+            }),
+        )
+        .expect("start loopback webhook");
+        let port = srv.port();
+
+        let body = r#"{"action":"celebrate"}"#;
+        let req = format!(
+            "POST /v1/trigger HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Pet-Token: {token}\r\nContent-Length: 50\r\n\r\n{body}"
+        );
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream.write_all(req.as_bytes()).expect("write");
+        stream.shutdown(std::net::Shutdown::Write).expect("shutdown write");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).expect("read");
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {resp}");
+        assert_eq!(*hits.lock().unwrap(), 0);
     }
 }
