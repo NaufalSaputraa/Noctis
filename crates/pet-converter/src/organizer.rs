@@ -73,13 +73,16 @@ pub struct FolderUndoManifest {
     /// `(original_path, moved_path)` pairs in execution order.
     pub moved_pairs: Vec<(PathBuf, PathBuf)>,
     pub created_dirs: Vec<PathBuf>,
+    /// Sources that could not be moved; execution continues past failures
+    /// so already-moved files always remain undoable via this manifest.
+    pub failed: Vec<PathBuf>,
 }
 
-fn unique_dest_in_dir(dir: &Path, file_name: &str, reserved: &mut BTreeSet<PathBuf>) -> PathBuf {
+fn unique_dest_in_dir(dir: &Path, file_name: &str, reserved: &mut BTreeSet<PathBuf>) -> Option<PathBuf> {
     let base = dir.join(file_name);
     if !base.exists() && !reserved.contains(&base) {
         reserved.insert(base.clone());
-        return base;
+        return Some(base);
     }
     let path = Path::new(file_name);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
@@ -92,10 +95,11 @@ fn unique_dest_in_dir(dir: &Path, file_name: &str, reserved: &mut BTreeSet<PathB
         let candidate = dir.join(candidate_name);
         if !candidate.exists() && !reserved.contains(&candidate) {
             reserved.insert(candidate.clone());
-            return candidate;
+            return Some(candidate);
         }
     }
-    base
+    // Never fall back to an existing path: that would overwrite user data.
+    None
 }
 
 /// Non-recursively plans Smart Folder Organization without touching existing subfolders.
@@ -124,7 +128,9 @@ pub fn plan_folder_organization(folder: &Path) -> Result<FolderPlan, ConverterEr
         };
         let category = FolderCategory::classify(&path);
         let dest_dir = folder.join(category.folder_name());
-        let dest = unique_dest_in_dir(&dest_dir, name, &mut reserved);
+        let Some(dest) = unique_dest_in_dir(&dest_dir, name, &mut reserved) else {
+            continue;
+        };
         categories.insert(category);
         moves.push(PlannedMove {
             from: path,
@@ -144,25 +150,54 @@ pub fn plan_folder_organization(folder: &Path) -> Result<FolderPlan, ConverterEr
 pub fn execute_folder_plan(plan: &FolderPlan) -> Result<FolderUndoManifest, ConverterError> {
     let mut moved_pairs = Vec::with_capacity(plan.moves.len());
     let mut created_dirs = Vec::new();
+    let mut failed = Vec::new();
+    // Re-reserve destinations at execution time: a file that appeared at a
+    // planned destination after planning must never be overwritten
+    // (fs::rename replaces existing files on Windows).
+    let mut reserved: BTreeSet<PathBuf> = BTreeSet::new();
 
     for mv in &plan.moves {
         if !mv.from.exists() {
             continue;
         }
-        if let Some(parent) = mv.to.parent() {
-            if !parent.exists() {
-                fs::create_dir_all(parent).map_err(|e| ConverterError::Io(e.to_string()))?;
-                created_dirs.push(parent.to_path_buf());
+        let Some(parent) = mv.to.parent() else {
+            failed.push(mv.from.clone());
+            continue;
+        };
+        if !parent.exists() {
+            match fs::create_dir_all(parent) {
+                Ok(()) => created_dirs.push(parent.to_path_buf()),
+                Err(_) => {
+                    failed.push(mv.from.clone());
+                    continue;
+                }
             }
         }
-        fs::rename(&mv.from, &mv.to).map_err(|e| ConverterError::Io(e.to_string()))?;
-        moved_pairs.push((mv.from.clone(), mv.to.clone()));
+        let Some(name) = mv.to.file_name().and_then(|n| n.to_str()) else {
+            failed.push(mv.from.clone());
+            continue;
+        };
+        let Some(dest) = unique_dest_in_dir(parent, name, &mut reserved) else {
+            failed.push(mv.from.clone());
+            continue;
+        };
+        match fs::rename(&mv.from, &dest) {
+            Ok(()) => moved_pairs.push((mv.from.clone(), dest)),
+            Err(_) => failed.push(mv.from.clone()),
+        }
     }
 
+    if moved_pairs.is_empty() && !failed.is_empty() {
+        return Err(ConverterError::Io(format!(
+            "could not move {} file(s)",
+            failed.len()
+        )));
+    }
     Ok(FolderUndoManifest {
         root: plan.root.clone(),
         moved_pairs,
         created_dirs,
+        failed,
     })
 }
 

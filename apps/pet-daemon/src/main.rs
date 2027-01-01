@@ -805,11 +805,16 @@ impl DaemonState {
         }
         let token = match read_secret(CRED_TARGET_WEBHOOK_TOKEN) {
             Some(t) => t,
-            None => {
-                let t = generate_webhook_token();
-                let _ = store_secret(CRED_TARGET_WEBHOOK_TOKEN, &t);
-                t
-            }
+            None => match generate_webhook_token() {
+                Ok(t) => {
+                    let _ = store_secret(CRED_TARGET_WEBHOOK_TOKEN, &t);
+                    t
+                }
+                Err(e) => {
+                    tracing::warn!("webhook disabled: {e}");
+                    return;
+                }
+            },
         };
         let tx = self.webhook_tx.clone();
         let wake_raw = self.host_hwnd.0 as isize;
@@ -1297,10 +1302,10 @@ impl DaemonState {
                 );
             }
             ArcAction::AiExplain => {
-                let input = ctx
-                    .text
-                    .or_else(read_clipboard_text)
-                    .unwrap_or_else(|| {
+                // Only dropped text is sent. Falling back to the clipboard
+                // here would exfiltrate whatever the user last copied
+                // (possibly a password) when they dropped a *file*.
+                let input = ctx.text.clone().unwrap_or_else(|| {
                         ctx.files
                             .iter()
                             .map(|p| p.display().to_string())
@@ -1471,7 +1476,8 @@ impl DaemonState {
             }
             "zones.update" => {
                 if let Some(raw_zones) = env.payload.get("no_fly_zones") {
-                    if let Ok(zones) = serde_json::from_value::<Vec<NoFlyZone>>(raw_zones.clone()) {
+                    if let Ok(mut zones) = serde_json::from_value::<Vec<NoFlyZone>>(raw_zones.clone()) {
+                        zones.truncate(64);
                         self.config.no_fly_zones = zones;
                         self.save_config();
                     }
@@ -1555,7 +1561,7 @@ impl DaemonState {
                     self.config.converter.default_format = fmt.to_ascii_lowercase();
                 }
                 if let Some(mw) = env.payload.get("max_width").and_then(|v| v.as_u64()) {
-                    self.config.converter.max_width = mw as u32;
+                    self.config.converter.max_width = u32::try_from(mw).unwrap_or(16_384).min(16_384);
                 }
                 if let Some(se) = env.payload.get("strip_exif").and_then(|v| v.as_bool()) {
                     self.config.converter.strip_exif = se;
@@ -1608,14 +1614,17 @@ impl DaemonState {
                     self.config.webhook.enabled = en;
                 }
                 if let Some(port) = env.payload.get("port").and_then(|v| v.as_u64()) {
-                    self.config.webhook.port = (port as u16).max(1024);
+                    self.config.webhook.port = u16::try_from(port).unwrap_or(38471).max(1024);
                 }
                 self.sync_webhook_server();
                 self.save_config();
                 self.telemetry_envelope()
             }
             "webhook.rotate_token" => {
-                let token = generate_webhook_token();
+                let token = match generate_webhook_token() {
+                    Ok(t) => t,
+                    Err(e) => return IpcEnvelope::err(e),
+                };
                 if let Err(e) = store_secret(CRED_TARGET_WEBHOOK_TOKEN, &token) {
                     return IpcEnvelope::err(e);
                 }
@@ -1690,7 +1699,8 @@ impl DaemonState {
             }
             "rules.update" => {
                 if let Some(raw_rules) = env.payload.get("rules") {
-                    if let Ok(rules) = serde_json::from_value::<Vec<RuleEntry>>(raw_rules.clone()) {
+                    if let Ok(mut rules) = serde_json::from_value::<Vec<RuleEntry>>(raw_rules.clone()) {
+                        rules.truncate(64);
                         self.config.rules = rules;
                         self.save_config();
                     }
@@ -2702,7 +2712,9 @@ thread_local! {
 
 fn parse_hex_rgba(hex: &str, alpha: u8) -> [u8; 4] {
     let clean = hex.trim().trim_start_matches('#');
-    if clean.len() == 6 {
+    // Byte-length 6 is not enough: "€€" is 6 bytes and slicing it at
+    // offset 2 panics (abort) on a non-char-boundary.
+    if clean.len() == 6 && clean.is_ascii() {
         if let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&clean[0..2], 16),
             u8::from_str_radix(&clean[2..4], 16),
@@ -2766,19 +2778,30 @@ fn load_or_init_config(config_path: &PathBuf) -> AppConfig {
         Ok(raw) => {
             let (cfg, fallback) = AppConfig::parse_or_default(&raw);
             if fallback {
-                tracing::warn!("config.toml invalid or unknown schema_version; restoring defaults");
+                // Preserve the unreadable/future-schema config for manual
+                // recovery instead of silently destroying every setting.
+                let backup = config_path.with_extension("toml.bak");
+                tracing::warn!(
+                    "config.toml invalid or unknown schema_version; backing up to {backup:?} and restoring defaults"
+                );
+                let _ = atomic_write_file(&backup, raw.as_bytes());
                 if let Ok(encoded) = cfg.to_toml_string() {
                     let _ = atomic_write_file(config_path, encoded.as_bytes());
                 }
             }
             cfg
         }
-        Err(_) => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let cfg = AppConfig::default();
             if let Ok(encoded) = cfg.to_toml_string() {
                 let _ = atomic_write_file(config_path, encoded.as_bytes());
             }
             cfg
+        }
+        Err(e) => {
+            // Permission/transient errors must not overwrite the real config.
+            tracing::warn!("could not read config.toml ({e}); using defaults for this session only");
+            AppConfig::default()
         }
     }
 }
@@ -2960,10 +2983,14 @@ unsafe extern "system" fn pet_wnd_proc(
                         }
                         WM_DPICHANGED => {
                             let new_dpi = (wparam.0 & 0xFFFF) as u32;
-                            let suggested = *(lparam.0 as *const RECT);
-                            pet.physics.x = suggested.left as f32;
-                            pet.physics.y = suggested.top as f32;
-                            pet.last_pos_px = (suggested.left, suggested.top);
+                            // lparam is attacker-controllable via SendMessage
+                            // from same-integrity processes: never deref null.
+                            if lparam.0 != 0 {
+                                let suggested = *(lparam.0 as *const RECT);
+                                pet.physics.x = suggested.left as f32;
+                                pet.physics.y = suggested.top as f32;
+                                pet.last_pos_px = (suggested.left, suggested.top);
+                            }
                             let sp = DaemonState::resolve_sprite_pack(&state.pack_cache, &pet.profile.pack_id);
                             pet.resize_for_scale(state.config.logical_size, new_dpi, &state.bounds, sp.as_deref());
                             handled = true;
@@ -3634,7 +3661,13 @@ fn main() {
 
     let mut msg = MSG::default();
     unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            // GetMessageW returns -1 on error; BOOL(-1).as_bool() is true,
+            // which would busy-loop dispatching a stale MSG.
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret <= 0 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

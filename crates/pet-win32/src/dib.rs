@@ -113,13 +113,14 @@ impl PersistentDib {
 
     /// Copies premultiplied 32-bit BGRA pixels directly into the mapped DIB buffer.
     pub fn write_bgra(&mut self, bgra: &[u8]) {
-        let expected = (self.width as usize) * (self.height as usize) * 4;
-        assert_eq!(
-            bgra.len(),
-            expected,
-            "BGRA buffer length must match DIB dimensions"
-        );
-        if self.bits.is_null() || expected == 0 {
+        // Never panic on a size mismatch: callers may have ignored an
+        // ensure_size failure (GDI exhaustion), and panic=abort would
+        // kill the daemon for a purely visual glitch.
+        let expected = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .unwrap_or(0);
+        if bgra.len() != expected || self.bits.is_null() || expected == 0 {
             return;
         }
         unsafe {

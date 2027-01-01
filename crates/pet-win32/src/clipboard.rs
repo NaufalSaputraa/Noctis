@@ -2,7 +2,9 @@ use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 
 const CF_UNICODETEXT: u32 = 13;
 
@@ -19,8 +21,11 @@ pub fn read_clipboard_text() -> Option<String> {
             if ptr.is_null() {
                 return None;
             }
+            // Bound the scan by the actual allocation: a buggy/hostile
+            // clipboard owner may provide a small buffer with no NUL.
+            let max_units = (GlobalSize(hglobal) / 2).min(65_536);
             let mut len = 0usize;
-            while len < 65_536 && *ptr.add(len) != 0 {
+            while len < max_units && *ptr.add(len) != 0 {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(ptr, len);

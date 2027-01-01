@@ -13,7 +13,7 @@ use crate::security::PIPE_CLIENT_ACCESS_MASK;
 /// (does not request `FILE_CREATE_PIPE_INSTANCE`).
 pub struct IpcClient {
     handle: HANDLE,
-    pending: String,
+    pending: Vec<u8>,
 }
 
 // Win32 pipe HANDLE values are kernel object handles safely transferable across threads under Mutex.
@@ -39,24 +39,32 @@ impl IpcClient {
         }
         Ok(Self {
             handle,
-            pending: String::new(),
+            pending: Vec::new(),
         })
     }
 
     pub fn request(&mut self, env: &IpcEnvelope) -> io::Result<IpcEnvelope> {
         let line = env.encode_ndjson_line().map_err(io::Error::other)?;
-        let mut written: u32 = 0;
-        unsafe {
-            WriteFile(self.handle, Some(line.as_bytes()), Some(&mut written), None)
-                .map_err(|e| io::Error::other(format!("WriteFile failed: {e}")))?;
+        let bytes = line.as_bytes();
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let mut written: u32 = 0;
+            unsafe {
+                WriteFile(self.handle, Some(&bytes[offset..]), Some(&mut written), None)
+                    .map_err(|e| io::Error::other(format!("WriteFile failed: {e}")))?;
+            }
+            if written == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "pipe write returned 0"));
+            }
+            offset += written as usize;
         }
 
         let mut buf = [0u8; 4096];
         loop {
-            if let Some(pos) = self.pending.find('\n') {
-                let raw_line = self.pending[..pos].to_string();
-                self.pending.drain(..=pos);
-                return IpcEnvelope::decode_ndjson_line(&raw_line).map_err(io::Error::other);
+            if let Some(pos) = self.pending.iter().position(|b| *b == b'\n') {
+                let raw: Vec<u8> = self.pending.drain(..=pos).collect();
+                let raw_line = std::str::from_utf8(&raw).map_err(io::Error::other)?;
+                return IpcEnvelope::decode_ndjson_line(raw_line).map_err(io::Error::other);
             }
             if self.pending.len() > MAX_NDJSON_LINE_BYTES * 2 {
                 return Err(io::Error::other("response exceeded max line size"));
@@ -72,9 +80,8 @@ impl IpcClient {
                     "pipe closed by daemon",
                 ));
             }
-            let chunk = std::str::from_utf8(&buf[..read as usize])
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            self.pending.push_str(chunk);
+            // Byte buffer: multibyte UTF-8 may straddle read chunks.
+            self.pending.extend_from_slice(&buf[..read as usize]);
         }
     }
 }

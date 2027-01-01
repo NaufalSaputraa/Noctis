@@ -139,6 +139,7 @@ export function WardrobeRosterView({ telemetry, onAction }: Props) {
               {PERSONALITIES.map((per) => (
                 <button
                   key={per.id}
+                  aria-pressed={pet.personality === per.id}
                   onClick={() => onAction("pet.update", { id: pet.id, personality: per.id })}
                   className={`px-2 py-1 rounded text-[11px] font-medium transition ${
                     pet.personality === per.id
@@ -156,6 +157,7 @@ export function WardrobeRosterView({ telemetry, onAction }: Props) {
               <span className="text-[11px] text-muted font-mono">{pet.scale.toFixed(1)}×</span>
               <input
                 type="range"
+                aria-label={`Skala ${pet.name}`}
                 min={0.5}
                 max={2.0}
                 step={0.1}
@@ -361,6 +363,7 @@ export function WardrobeRosterView({ telemetry, onAction }: Props) {
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Cari nama, author, atau tag..."
+                  aria-label="Cari pack komunitas"
                   className="w-full rounded-lg border border-borderline bg-base pl-8 pr-3 py-1.5 text-[11px] text-ink placeholder:text-muted focus:outline-none focus:border-highlight/60"
                 />
               </div>

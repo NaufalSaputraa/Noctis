@@ -301,4 +301,13 @@ fps = 4
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn duplicate_and_case_variant_entries_are_rejected() {
+        let manifest: &[u8] = b"[pack]\nschema_version = 1\nid = \"x\"\nname = \"X\"\nversion = \"1\"\nauthor = \"T\"\nrender_mode = \"sprite_sheet\"\n";
+        let bytes = build_zip(&[("manifest.toml", manifest), ("MANIFEST.TOML", manifest)]);
+        assert!(load_petpack_from_bytes(&bytes).is_err());
+        assert!(validate_entry_path("sprites/idle.png.").is_err());
+        assert!(validate_entry_path("sprites/idle.png ").is_err());
+    }
 }

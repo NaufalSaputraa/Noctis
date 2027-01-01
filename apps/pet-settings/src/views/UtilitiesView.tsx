@@ -1,10 +1,64 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Timer, FolderOutput, Sparkles, Webhook, KeyRound, Copy, Check, Play, Pause, RotateCcw } from "lucide-react";
 import type { DaemonTelemetry } from "../types";
 
 interface Props {
   telemetry: DaemonTelemetry;
   onAction: (msgType: string, payload?: Record<string, unknown>) => Promise<DaemonTelemetry | null>;
+}
+
+/**
+ * Number/text fields bound straight to telemetry fight the user: clearing
+ * "25" to type "45" sends 0, the daemon clamps it to 1, and the field
+ * rewrites itself mid-typing (45 becomes 145 -> clamped 120). These draft
+ * inputs keep local text while focused and commit once on blur/Enter.
+ */
+function DraftNumberInput({
+  value, min, max, onCommit, className, ariaLabel,
+}: {
+  value: number; min: number; max: number;
+  onCommit: (n: number) => void; className?: string; ariaLabel: string;
+}) {
+  const [draft, setDraft] = useState(String(value));
+  const focused = useRef(false);
+  useEffect(() => { if (!focused.current) setDraft(String(value)); }, [value]);
+  const commit = () => {
+    const n = Number(draft);
+    if (draft.trim() !== "" && Number.isFinite(n)) onCommit(Math.max(min, Math.min(max, Math.round(n))));
+    else setDraft(String(value));
+  };
+  return (
+    <input
+      type="number" min={min} max={max} value={draft} aria-label={ariaLabel}
+      onFocus={() => { focused.current = true; }}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => { focused.current = false; commit(); }}
+      onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
+      className={className}
+    />
+  );
+}
+
+function DraftTextInput({
+  value, onCommit, className, placeholder, ariaLabel,
+}: {
+  value: string; onCommit: (s: string) => void;
+  className?: string; placeholder?: string; ariaLabel: string;
+}) {
+  const [draft, setDraft] = useState(value);
+  const focused = useRef(false);
+  useEffect(() => { if (!focused.current) setDraft(value); }, [value]);
+  const commit = () => { if (draft.trim() !== value) onCommit(draft.trim()); };
+  return (
+    <input
+      type="text" value={draft} placeholder={placeholder} aria-label={ariaLabel}
+      onFocus={() => { focused.current = true; }}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => { focused.current = false; commit(); }}
+      onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
+      className={className}
+    />
+  );
 }
 
 function formatTimer(secs: number): string {
@@ -88,28 +142,24 @@ export function UtilitiesView({ telemetry, onAction }: Props) {
           <div className="flex items-center gap-3 text-xs">
             <label className="flex items-center gap-1.5 text-muted">
               <span>Fokus</span>
-              <input
-                type="number"
+              <DraftNumberInput
                 min={1}
                 max={120}
                 value={config.pomodoro.focus_minutes}
-                onChange={(e) =>
-                  onAction("pomodoro.control", { focus_minutes: Number(e.target.value) })
-                }
+                ariaLabel="Durasi fokus (menit)"
+                onCommit={(n) => onAction("pomodoro.control", { focus_minutes: n })}
                 className="w-14 rounded-md border border-borderline bg-base px-2 py-1 text-ink font-mono text-xs"
               />
               <span>m</span>
             </label>
             <label className="flex items-center gap-1.5 text-muted">
               <span>Istirahat</span>
-              <input
-                type="number"
+              <DraftNumberInput
                 min={1}
                 max={60}
                 value={config.pomodoro.break_minutes}
-                onChange={(e) =>
-                  onAction("pomodoro.control", { break_minutes: Number(e.target.value) })
-                }
+                ariaLabel="Durasi istirahat (menit)"
+                onCommit={(n) => onAction("pomodoro.control", { break_minutes: n })}
                 className="w-14 rounded-md border border-borderline bg-base px-2 py-1 text-ink font-mono text-xs"
               />
               <span>m</span>
@@ -125,6 +175,7 @@ export function UtilitiesView({ telemetry, onAction }: Props) {
             </div>
           </div>
           <button
+            role="switch" aria-checked={config.wellness.enabled} aria-label="Flow-Aware Wellness Nudge"
             onClick={() => onAction("wellness.update", { enabled: !config.wellness.enabled })}
             className={`relative h-5 w-9 shrink-0 rounded-full transition ${
               config.wellness.enabled ? "bg-accent" : "bg-borderline"
@@ -186,6 +237,9 @@ export function UtilitiesView({ telemetry, onAction }: Props) {
               </div>
             </div>
             <button
+              role="switch"
+              aria-checked={config.converter.tier2_enabled}
+              aria-label="Tier 2 External CLI Sidecar"
               onClick={() =>
                 onAction("converter.update", { tier2_enabled: !config.converter.tier2_enabled })
               }
@@ -204,6 +258,7 @@ export function UtilitiesView({ telemetry, onAction }: Props) {
             <input
               type="text"
               placeholder="filee.exe (KnifeLemon/Filee) atau ffmpeg.exe (opsional)"
+              aria-label="Path CLI Tier 2"
               value={cliPathInput}
               onChange={(e) => setCliPathInput(e.target.value)}
               className="flex-1 rounded-lg border border-borderline bg-base px-2.5 py-1.5 text-xs text-ink font-mono placeholder:text-muted/60"
@@ -226,6 +281,7 @@ export function UtilitiesView({ telemetry, onAction }: Props) {
             <h2 className="text-sm font-medium text-ink">On-Demand AI (Opt-In)</h2>
           </div>
           <button
+            role="switch" aria-checked={config.ai.enabled} aria-label="On-Demand AI"
             onClick={() => onAction("ai.update", { enabled: !config.ai.enabled })}
             className={`relative h-5 w-9 shrink-0 rounded-full transition ${
               config.ai.enabled ? "bg-accent" : "bg-borderline"
@@ -240,17 +296,17 @@ export function UtilitiesView({ telemetry, onAction }: Props) {
         </div>
 
         <div className="grid grid-cols-2 gap-2.5 text-xs">
-          <input
-            type="text"
+          <DraftTextInput
             value={config.ai.endpoint_url}
-            onChange={(e) => onAction("ai.update", { endpoint_url: e.target.value })}
+            ariaLabel="Endpoint URL AI"
+            onCommit={(v) => onAction("ai.update", { endpoint_url: v })}
             placeholder="http://127.0.0.1:11434/v1/chat/completions"
             className="rounded-lg border border-borderline bg-base px-2.5 py-1.5 text-ink font-mono text-[11px]"
           />
-          <input
-            type="text"
+          <DraftTextInput
             value={config.ai.model}
-            onChange={(e) => onAction("ai.update", { model: e.target.value })}
+            ariaLabel="Model AI"
+            onCommit={(v) => onAction("ai.update", { model: v })}
             placeholder="llama3.2"
             className="rounded-lg border border-borderline bg-base px-2.5 py-1.5 text-ink font-mono text-[11px]"
           />
@@ -259,6 +315,7 @@ export function UtilitiesView({ telemetry, onAction }: Props) {
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2">
             <select
+              aria-label="Provider AI"
               value={config.ai.provider}
               onChange={(e) => onAction("ai.update", { provider: e.target.value })}
               className="rounded-lg border border-borderline bg-base px-2.5 py-1.5 text-ink text-xs"
@@ -293,6 +350,7 @@ export function UtilitiesView({ telemetry, onAction }: Props) {
             value={apiKeyInput}
             onChange={(e) => setApiKeyInput(e.target.value)}
             placeholder="Masukkan API key (write-only, tidak disimpan di config.toml)"
+            aria-label="API key AI"
             className="flex-1 rounded-lg border border-borderline bg-base px-2.5 py-1.5 text-xs text-ink placeholder:text-muted/60"
           />
           <button
@@ -325,6 +383,7 @@ export function UtilitiesView({ telemetry, onAction }: Props) {
             </div>
           </div>
           <button
+            role="switch" aria-checked={config.webhook.enabled} aria-label="Local Webhook API"
             onClick={() => onAction("webhook.update", { enabled: !config.webhook.enabled })}
             className={`relative h-5 w-9 shrink-0 rounded-full transition ${
               config.webhook.enabled ? "bg-accent" : "bg-borderline"
@@ -341,12 +400,12 @@ export function UtilitiesView({ telemetry, onAction }: Props) {
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <label className="flex items-center gap-1.5 text-muted">
             <span>Port</span>
-            <input
-              type="number"
+            <DraftNumberInput
               min={1024}
               max={65535}
               value={config.webhook.port}
-              onChange={(e) => onAction("webhook.update", { port: Number(e.target.value) })}
+              ariaLabel="Port webhook"
+              onCommit={(n) => onAction("webhook.update", { port: n })}
               className="w-20 rounded-lg border border-borderline bg-base px-2 py-1 text-ink font-mono text-xs"
             />
           </label>

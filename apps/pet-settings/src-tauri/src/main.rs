@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use pet_ipc::{DaemonTelemetry, IpcClient, IpcEnvelope, PIPE_NAME};
+use pet_ipc::{IpcClient, IpcEnvelope, PIPE_NAME};
 use serde_json::Value;
 use tauri::{Manager, WindowEvent};
 
@@ -31,12 +31,52 @@ fn send_raw(state: &PipeState, msg_type: &str, payload: Value) -> Result<IpcEnve
     }
 }
 
+/// The WebView is untrusted input: only message types the settings UI
+/// actually uses may cross to the daemon. Without this, any JS running in
+/// the WebView could invoke the daemon's full surface (set AI key, rotate
+/// webhook token, set tier2 CLI path, install packs, ...).
+const ALLOWED_IPC_TYPES: &[&str] = &[
+    "state.get",
+    "physics.update",
+    "preset.apply",
+    "action.drop_test",
+    "action.recall_all",
+    "toggles.set",
+    "registry.list",
+    "registry.install",
+    "zones.update",
+    "dock.select",
+    "pet.spawn",
+    "pet.despawn",
+    "pet.update",
+    "pomodoro.control",
+    "wellness.update",
+    "converter.update",
+    "ai.update",
+    "ai.set_key",
+    "ai.clear_key",
+    "webhook.update",
+    "webhook.rotate_token",
+    "pocket.remove",
+    "rules.update",
+    // The Pocket "Preview Arc Menu" button in UtilitiesView uses this; the
+    // allowlist principle is "types the settings UI actually uses".
+    "demo.preview_v095",
+];
+
+fn is_allowed_ipc_type(msg_type: &str) -> bool {
+    ALLOWED_IPC_TYPES.contains(&msg_type)
+}
+
 #[tauri::command]
 fn send_ipc(
     state: tauri::State<'_, PipeState>,
     msg_type: String,
     payload: Value,
-) -> Result<DaemonTelemetry, String> {
+) -> Result<Value, String> {
+    if !is_allowed_ipc_type(&msg_type) {
+        return Err(format!("IPC message type not allowed: {msg_type}"));
+    }
     let reply = send_raw(&state, &msg_type, payload)?;
     if reply.msg_type == "error" {
         let msg = reply
@@ -46,11 +86,25 @@ fn send_ipc(
             .unwrap_or("daemon returned error");
         return Err(msg.to_string());
     }
-    serde_json::from_value(reply.payload).map_err(|e| e.to_string())
+    // Forward the daemon payload verbatim. Deserializing into
+    // DaemonTelemetry here silently dropped reply-only fields the UI
+    // depends on (registry_packs from registry.list, new_token from
+    // webhook.rotate_token), leaving Load Catalog / Generate Token dead.
+    Ok(reply.payload)
 }
 
 #[tauri::command]
 fn import_pack_path(state: tauri::State<'_, PipeState>, path: String) -> Result<Value, String> {
+    // Validate here, not only in the file-picker filter: drag-drop and
+    // direct invoke bypass the picker entirely.
+    let p = std::path::Path::new(&path);
+    let ext_ok = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("petpack") || e.eq_ignore_ascii_case("zip"));
+    if !p.is_dir() && !ext_ok {
+        return Err("only .petpack, .zip, or a Shimeji folder can be imported".to_string());
+    }
     let reply = send_raw(&state, "pack.import", serde_json::json!({ "path": path }))?;
     if reply.msg_type == "error" {
         let msg = reply
@@ -125,4 +179,20 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error running pet-settings");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_ipc_type;
+
+    #[test]
+    fn ipc_allowlist_blocks_unknown_and_demo_types() {
+        assert!(is_allowed_ipc_type("state.get"));
+        assert!(is_allowed_ipc_type("ai.set_key"));
+        assert!(is_allowed_ipc_type("demo.preview_v095"));
+        assert!(!is_allowed_ipc_type("demo.onboarding"));
+        assert!(!is_allowed_ipc_type("pack.import"));
+        assert!(!is_allowed_ipc_type("ping"));
+        assert!(!is_allowed_ipc_type(""));
+    }
 }

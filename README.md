@@ -6,8 +6,8 @@
 Built with **Rust + native Win32** and a **Spawn-on-Demand Tauri v2 Control Studio** (0 MB RAM when closed).
 
 [![Windows 11](https://img.shields.io/badge/Platform-Windows%2011%20x64-0E152B?style=flat-square&logo=windows11&logoColor=6366F1)](https://github.com/NaufalSaputraa/Noctis)
-[![Release v1.1.0](https://img.shields.io/badge/Release-v1.1.0-0E152B?style=flat-square&color=818CF8)](https://github.com/NaufalSaputraa/Noctis/releases)
-[![Binary Size](https://img.shields.io/badge/Release%20Total-7.10%20MB-0E152B?style=flat-square&color=6366F1)](https://github.com/NaufalSaputraa/Noctis/releases)
+[![Release v1.2.0](https://img.shields.io/badge/Release-v1.2.0-0E152B?style=flat-square&color=818CF8)](https://github.com/NaufalSaputraa/Noctis/releases)
+[![Binary Size](https://img.shields.io/badge/Release%20Total%20(v1.1.0)-7.10%20MB-0E152B?style=flat-square&color=6366F1)](https://github.com/NaufalSaputraa/Noctis/releases)
 [![Zero Hooks](https://img.shields.io/badge/Keyboard%20Hooks-Zero-0E152B?style=flat-square&color=34D399)](PROJECT_BRIEF.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-0E152B?style=flat-square&color=A78BFA)](https://github.com/NaufalSaputraa/Noctis)
 
@@ -21,7 +21,12 @@ Built with **Rust + native Win32** and a **Spawn-on-Demand Tauri v2 Control Stud
 
 ---
 
-## ✨ What's New in `v1.1.0`
+## ✨ What's New in `v1.2.0`
+
+- **Tactile UX & Smart Auto Placement:** refined quick-menu/speech-bubble interactions and smarter automatic pet placement (`auto`, floor, corners, window perch) with cursor-dodge.
+- **Live Synced Lyrics:** speech-bubble lyrics synced to the currently playing track (opt-in, can be disabled in Control Studio).
+
+### Previously in `v1.1.0`
 
 - **24-Pose Animation Packs:** Both **Noctis** & **Selene** now ship with **24 hand-aligned poses** (`delta ≤ 1 px` across 4-frame `walk_1..4`, pixel-locked `idle_blink` with `0.0000%` diff outside the eyes, and hand-free `dragged` → `drag_swing`).
 - **Expanded Priority HFSM & Physics:** 4-frame `Walk`, randomized natural `Idle Blink` (3–5 s), **EMA + hysteresis `Drag Swing`** (`enter |vx| > 95`, `exit |vx| < 35`, min-hold 80 ms), `LandSquish` (160 ms), `Celebrate` (Pomodoro / converter / webhook), `Stretch` (Wellness Nudge / waking from `Nap`), `WallClimb` (2-frame + vertical bob), and `EdgePeek` (bounded outer-edge clip respecting `No-Fly Zones` & `Deep Focus`).
@@ -57,7 +62,7 @@ Built with **Rust + native Win32** and a **Spawn-on-Demand Tauri v2 Control Stud
 
 ---
 
-## 📊 Verified Resource Budget (Release `v1.1.0`)
+## 📊 Verified Resource Budget (measured on Release `v1.1.0`; not yet re-measured for `v1.2.0`)
 
 | Metric | Budget Target | Measured |
 | :--- | :---: | :---: |
@@ -95,9 +100,10 @@ Create an empty file named `portable.flag` next to `pet-daemon.exe`. All `config
 
 ```powershell
 # 1. Build Control Studio frontend
+npm --prefix apps/pet-settings ci
 npm --prefix apps/pet-settings run build
 
-# 2. Lint & test the full Rust workspace (57 tests)
+# 2. Lint & test the full Rust workspace
 cargo clippy --workspace -- -D warnings
 cargo test --workspace
 

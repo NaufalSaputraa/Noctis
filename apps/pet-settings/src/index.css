@@ -56,3 +56,9 @@ input[type="range"].pet-slider::-webkit-slider-thumb {
 input[type="range"].pet-slider::-webkit-slider-thumb:hover {
   transform: scale(1.12);
 }
+
+/* Keyboard focus must be visible even though the track has outline:none. */
+input[type="range"].pet-slider:focus-visible {
+  outline: 2px solid #818cf8;
+  outline-offset: 4px;
+}
