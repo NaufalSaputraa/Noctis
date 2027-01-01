@@ -1531,14 +1531,14 @@ impl DaemonState {
                 let cmd = env.payload.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
                 self.trigger_pomodoro(cmd);
                 if let Some(fm) = env.payload.get("focus_minutes").and_then(|v| v.as_u64()) {
-                    self.config.pomodoro.focus_minutes = (fm as u32).clamp(1, 120);
+                    self.config.pomodoro.focus_minutes = u32::try_from(fm).unwrap_or(120).clamp(1, 120);
                     if !self.pomodoro_running && !self.pomodoro_is_break {
                         self.pomodoro_remaining_secs = (self.config.pomodoro.focus_minutes * 60) as f32;
                     }
                     self.save_config();
                 }
                 if let Some(bm) = env.payload.get("break_minutes").and_then(|v| v.as_u64()) {
-                    self.config.pomodoro.break_minutes = (bm as u32).clamp(1, 60);
+                    self.config.pomodoro.break_minutes = u32::try_from(bm).unwrap_or(60).clamp(1, 60);
                     self.save_config();
                 }
                 self.telemetry_envelope()
@@ -1551,7 +1551,7 @@ impl DaemonState {
                     }
                 }
                 if let Some(mins) = env.payload.get("interval_minutes").and_then(|v| v.as_u64()) {
-                    self.config.wellness.interval_minutes = (mins as u32).clamp(15, 240);
+                    self.config.wellness.interval_minutes = u32::try_from(mins).unwrap_or(240).clamp(15, 240);
                 }
                 self.save_config();
                 self.telemetry_envelope()

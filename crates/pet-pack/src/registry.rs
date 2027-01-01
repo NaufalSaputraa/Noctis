@@ -120,11 +120,13 @@ pub fn validate_https_url(url: &str) -> Result<(), RegistryError> {
             return Err(reject());
         }
     } else if host_lc
-        .chars()
-        .all(|c| c.is_ascii_digit() || c == '.' || c == 'x' || ('a'..='f').contains(&c))
-        && host_lc.chars().next().is_some_and(|c| c.is_ascii_digit())
+        .rsplit('.')
+        .next()
+        .is_some_and(|tld| !tld.is_empty() && tld.as_bytes()[0].is_ascii_digit())
     {
-        // Looks numeric but did not parse: refuse rather than guess.
+        // Valid DNS TLDs never start with a digit; a host whose final label
+        // starts with a digit looks like a malformed/overflowing numeric IP
+        // (e.g. 08.0.0.1, 0x100000000) — refuse rather than guess.
         return Err(reject());
     }
     Ok(())
@@ -199,7 +201,28 @@ pub fn validate_pack_id(id: &str) -> Result<(), RegistryError> {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
         && !matches!(
             id.to_ascii_uppercase().as_str(),
-            "CON" | "PRN" | "AUX" | "NUL"
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
         );
     if ok {
         Ok(())
@@ -293,6 +316,7 @@ pub fn fetch_registry_https(url: &str) -> Result<PackRegistry, RegistryError> {
 /// validates through the 6-layer sandbox, and persists `<id>.petpack` into `packs_dir`.
 pub fn download_and_install_pack(entry: &RegistryEntry, packs_dir: &Path) -> Result<PathBuf, RegistryError> {
     validate_https_url(&entry.download_url)?;
+    validate_pack_id(&entry.id)?;
     fs::create_dir_all(packs_dir).map_err(|e| RegistryError::Io(e.to_string()))?;
 
     let agent = ureq::AgentBuilder::new()
@@ -310,7 +334,6 @@ pub fn download_and_install_pack(entry: &RegistryEntry, packs_dir: &Path) -> Res
         .read_to_end(&mut bytes)
         .map_err(|e| RegistryError::Network(e.to_string()))?;
 
-    validate_pack_id(&entry.id)?;
     let safe_id = entry.id.clone();
     // Unpredictable, create_new temp name: a pre-planted symlink at a
     // predictable path must not redirect unverified bytes elsewhere.
@@ -464,9 +487,16 @@ render_mode = "sprite_sheet"
         }
         assert!(validate_https_url("https://cdn.example.com/packs/a.petpack").is_ok());
         assert!(validate_https_url("https://8.8.8.8/packs/a.petpack").is_ok());
+        assert!(validate_https_url("https://123.de/pack.petpack").is_ok());
+        assert!(validate_https_url("https://42.be/pack.petpack").is_ok());
+        assert!(validate_https_url("https://0x.ca/pack.petpack").is_ok());
+        assert!(validate_https_url("https://08.0.0.1/pack.petpack").is_err());
+        assert!(validate_https_url("https://0x100000000/pack.petpack").is_err());
         assert!(validate_pack_id("").is_err());
         assert!(validate_pack_id("a/b").is_err());
         assert!(validate_pack_id("CON").is_err());
+        assert!(validate_pack_id("com1").is_err());
+        assert!(validate_pack_id("lpt9").is_err());
         assert!(validate_pack_id("selene-2").is_ok());
     }
 }

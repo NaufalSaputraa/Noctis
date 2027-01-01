@@ -66,7 +66,7 @@ pub fn resolve_api_key() -> Option<String> {
 /// (local Ollama/LM Studio), and rejects everything else. Userinfo in the
 /// URL is rejected so credentials cannot hide in the authority.
 pub fn validate_ai_endpoint(endpoint: &str) -> Result<bool, AiError> {
-    let lower = endpoint.to_ascii_lowercase();
+    let lower = endpoint.trim().to_ascii_lowercase();
     let (is_https, rest) = if let Some(r) = lower.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = lower.strip_prefix("http://") {
@@ -81,10 +81,14 @@ pub fn validate_ai_endpoint(endpoint: &str) -> Result<bool, AiError> {
     if is_https {
         return Ok(true);
     }
-    let host = authority
-        .strip_prefix('[')
-        .and_then(|r| r.split(']').next())
-        .unwrap_or_else(|| authority.split(':').next().unwrap_or(""));
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err(AiError::InsecureEndpoint);
+        };
+        &rest[..end]
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
     if matches!(host, "127.0.0.1" | "localhost" | "::1") {
         Ok(false)
     } else {
@@ -248,6 +252,15 @@ mod tests {
         assert_eq!(
             validate_ai_endpoint("http://127.0.0.1:11434/v1/chat/completions"),
             Ok(false)
+        );
+        assert_eq!(validate_ai_endpoint("http://[::1]:11434/v1"), Ok(false));
+        assert_eq!(
+            validate_ai_endpoint("  https://api.example.com/v1  "),
+            Ok(true)
+        );
+        assert_eq!(
+            validate_ai_endpoint("http://[::1/v1"),
+            Err(AiError::InsecureEndpoint)
         );
         assert_eq!(validate_ai_endpoint("http://localhost:1234/v1"), Ok(false));
         assert_eq!(

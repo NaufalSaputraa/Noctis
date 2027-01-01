@@ -24,8 +24,13 @@ function DraftNumberInput({
   useEffect(() => { if (!focused.current) setDraft(String(value)); }, [value]);
   const commit = () => {
     const n = Number(draft);
-    if (draft.trim() !== "" && Number.isFinite(n)) onCommit(Math.max(min, Math.min(max, Math.round(n))));
-    else setDraft(String(value));
+    if (draft.trim() !== "" && Number.isFinite(n)) {
+      const clamped = Math.max(min, Math.min(max, Math.round(n)));
+      setDraft(String(clamped));
+      if (clamped !== value) onCommit(clamped);
+    } else {
+      setDraft(String(value));
+    }
   };
   return (
     <input
@@ -48,7 +53,11 @@ function DraftTextInput({
   const [draft, setDraft] = useState(value);
   const focused = useRef(false);
   useEffect(() => { if (!focused.current) setDraft(value); }, [value]);
-  const commit = () => { if (draft.trim() !== value) onCommit(draft.trim()); };
+  const commit = () => {
+    const trimmed = draft.trim();
+    setDraft(trimmed);
+    if (trimmed !== value) onCommit(trimmed);
+  };
   return (
     <input
       type="text" value={draft} placeholder={placeholder} aria-label={ariaLabel}
