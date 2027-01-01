@@ -401,13 +401,49 @@ impl AppConfig {
                 } else {
                     default_volume()
                 };
-                cfg.gravity = cfg.gravity.clamp(200.0, 2200.0);
-                cfg.bounciness = cfg.bounciness.clamp(0.0, 0.90);
+                // f32::clamp propagates NaN, so non-finite values must be
+                // replaced explicitly or they poison physics/render forever.
+                cfg.gravity = if cfg.gravity.is_finite() {
+                    cfg.gravity.clamp(200.0, 2200.0)
+                } else {
+                    default_gravity()
+                };
+                cfg.bounciness = if cfg.bounciness.is_finite() {
+                    cfg.bounciness.clamp(0.0, 0.90)
+                } else {
+                    default_bounciness()
+                };
+                cfg.milestones.distance_px = if cfg.milestones.distance_px.is_finite() {
+                    cfg.milestones.distance_px.max(0.0)
+                } else {
+                    0.0
+                };
+                cfg.milestones.companion_secs = if cfg.milestones.companion_secs.is_finite() {
+                    cfg.milestones.companion_secs.max(0.0)
+                } else {
+                    0.0
+                };
+                // Bound collections so a hostile/corrupt config cannot spawn
+                // unbounded windows or bloat every telemetry payload.
+                cfg.pets.truncate(8);
+                cfg.no_fly_zones.truncate(64);
+                cfg.rules.truncate(64);
+                cfg.pocket.truncate(128);
+                for zone in &mut cfg.no_fly_zones {
+                    for v in [&mut zone.x_norm, &mut zone.y_norm, &mut zone.w_norm, &mut zone.h_norm] {
+                        *v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+                    }
+                }
+                cfg.converter.max_width = cfg.converter.max_width.min(16_384);
                 if cfg.pets.is_empty() {
                     cfg.pets.push(PetProfile::default_noctis());
                 }
                 for pet in &mut cfg.pets {
-                    pet.scale = pet.scale.clamp(0.5, 2.0);
+                    pet.scale = if pet.scale.is_finite() {
+                        pet.scale.clamp(0.5, 2.0)
+                    } else {
+                        1.0
+                    };
                     if pet.pack_id == "cyber-neko-indigo" {
                         pet.pack_id = "noctis".to_string();
                     }
@@ -502,5 +538,20 @@ mod v12_tests {
         let (sanitized, _) =
             AppConfig::parse_or_default("schema_version = 1\nplacement_mode = \"moon\"\n");
         assert_eq!(sanitized.placement_mode, "auto");
+    }
+
+    #[test]
+    fn non_finite_and_oversized_config_values_are_sanitized() {
+        let (cfg, fallback) = AppConfig::parse_or_default(
+            "schema_version = 1\ngravity = nan\nbounciness = inf\n[converter]\nmax_width = 4294967295\n[[pets]]\nid = \"p1\"\nname = \"P\"\nscale = nan\n[[no_fly_zones]]\nid = \"z\"\nlabel = \"Z\"\nx_norm = nan\ny_norm = 2.0\nw_norm = 0.5\nh_norm = -1.0\n",
+        );
+        assert!(!fallback);
+        assert!(cfg.gravity.is_finite());
+        assert!(cfg.bounciness.is_finite());
+        assert_eq!(cfg.converter.max_width, 16_384);
+        assert_eq!(cfg.pets[0].scale, 1.0);
+        assert_eq!(cfg.no_fly_zones[0].x_norm, 0.0);
+        assert_eq!(cfg.no_fly_zones[0].y_norm, 1.0);
+        assert_eq!(cfg.no_fly_zones[0].h_norm, 0.0);
     }
 }

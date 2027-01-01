@@ -688,8 +688,8 @@ mod tests {
         // After unplugging secondary monitor, pet snaps back to primary.
         let single = WorldBounds::new(vec![bounds.monitors[1].clone()]);
         let (rx, ry) = single.pull_into_active_monitors(-900.0, 500.0, 256.0, 256.0);
-        assert!(rx >= 0.0 && rx <= 1920.0 - 256.0);
-        assert!(ry >= 0.0 && ry <= 1080.0 - 256.0);
+        assert!((0.0..=1920.0 - 256.0).contains(&rx));
+        assert!((0.0..=1080.0 - 256.0).contains(&ry));
     }
 
     #[test]

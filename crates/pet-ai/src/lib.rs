@@ -1,3 +1,4 @@
+use std::io::Read as _;
 use std::time::Duration;
 
 use pet_core::AiConfig;
@@ -31,6 +32,7 @@ pub enum AiError {
     Disabled,
     EmptyInput,
     MissingEndpoint,
+    InsecureEndpoint,
     Http(String),
     Parse(String),
 }
@@ -41,6 +43,10 @@ impl std::fmt::Display for AiError {
             Self::Disabled => write!(f, "AI module is disabled (opt-in OFF)"),
             Self::EmptyInput => write!(f, "Clipboard or dropped text is empty"),
             Self::MissingEndpoint => write!(f, "AI endpoint URL is empty"),
+            Self::InsecureEndpoint => write!(
+                f,
+                "AI endpoint must be https:// (http:// is only allowed for loopback Ollama/LM Studio)"
+            ),
             Self::Http(e) => write!(f, "AI request failed: {e}"),
             Self::Parse(e) => write!(f, "AI response parse error: {e}"),
         }
@@ -53,6 +59,41 @@ impl std::error::Error for AiError {}
 /// env var in Portable Mode). Never reads keys from `config.toml`.
 pub fn resolve_api_key() -> Option<String> {
     read_secret(CRED_TARGET_AI_KEY)
+}
+
+
+/// Returns `Ok(true)` for https endpoints, `Ok(false)` for loopback http
+/// (local Ollama/LM Studio), and rejects everything else. Userinfo in the
+/// URL is rejected so credentials cannot hide in the authority.
+pub fn validate_ai_endpoint(endpoint: &str) -> Result<bool, AiError> {
+    let lower = endpoint.trim().to_ascii_lowercase();
+    let (is_https, rest) = if let Some(r) = lower.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(AiError::InsecureEndpoint);
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(AiError::InsecureEndpoint);
+    }
+    if is_https {
+        return Ok(true);
+    }
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err(AiError::InsecureEndpoint);
+        };
+        &rest[..end]
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        Ok(false)
+    } else {
+        Err(AiError::InsecureEndpoint)
+    }
 }
 
 fn truncate_input(raw: &str) -> &str {
@@ -83,11 +124,17 @@ pub fn run_one_step_action(
     if endpoint.is_empty() {
         return Err(AiError::MissingEndpoint);
     }
+    // Validate BEFORE reading the API key: a plaintext/non-loopback endpoint
+    // must never receive the Bearer/x-goog-api-key header.
+    let is_https = validate_ai_endpoint(endpoint)?;
 
     let safe_input = truncate_input(trimmed);
     let api_key = resolve_api_key();
 
     let agent = ureq::AgentBuilder::new()
+        .https_only(is_https)
+        // Never follow redirects with a credential header attached.
+        .redirects(0)
         .timeout_connect(Duration::from_secs(5))
         .timeout(REQUEST_TIMEOUT)
         .build();
@@ -129,9 +176,17 @@ pub fn run_one_step_action(
             .map_err(|e| AiError::Http(e.to_string()))?
     };
 
-    let json: serde_json::Value = response
-        .into_json()
+    let mut body = Vec::new();
+    response
+        .into_reader()
+        .take(256 * 1024 + 1)
+        .read_to_end(&mut body)
         .map_err(|e| AiError::Parse(e.to_string()))?;
+    if body.len() > 256 * 1024 {
+        return Err(AiError::Parse("AI response exceeds 256 KiB".to_string()));
+    }
+    let json: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|e| AiError::Parse(e.to_string()))?;
 
     let text = if config.provider.eq_ignore_ascii_case("gemini") {
         json["candidates"][0]["content"]["parts"][0]["text"]
@@ -189,5 +244,36 @@ mod tests {
         s.push('🐱');
         let cut = truncate_input(&s);
         assert_eq!(cut.len(), MAX_INPUT_CHARS - 1);
+    }
+
+    #[test]
+    fn ai_endpoint_must_be_https_or_loopback_http() {
+        assert_eq!(validate_ai_endpoint("https://api.example.com/v1"), Ok(true));
+        assert_eq!(
+            validate_ai_endpoint("http://127.0.0.1:11434/v1/chat/completions"),
+            Ok(false)
+        );
+        assert_eq!(validate_ai_endpoint("http://[::1]:11434/v1"), Ok(false));
+        assert_eq!(
+            validate_ai_endpoint("  https://api.example.com/v1  "),
+            Ok(true)
+        );
+        assert_eq!(
+            validate_ai_endpoint("http://[::1/v1"),
+            Err(AiError::InsecureEndpoint)
+        );
+        assert_eq!(validate_ai_endpoint("http://localhost:1234/v1"), Ok(false));
+        assert_eq!(
+            validate_ai_endpoint("http://evil.example/v1"),
+            Err(AiError::InsecureEndpoint)
+        );
+        assert_eq!(
+            validate_ai_endpoint("https://user:pass@api.example.com/v1"),
+            Err(AiError::InsecureEndpoint)
+        );
+        assert_eq!(
+            validate_ai_endpoint("file:///etc/passwd"),
+            Err(AiError::InsecureEndpoint)
+        );
     }
 }

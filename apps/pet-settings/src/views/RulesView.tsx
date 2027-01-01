@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Plus, ArrowRight } from "lucide-react";
+import { Plus, ArrowRight, Trash2 } from "lucide-react";
 import type { DaemonTelemetry, RuleEntry } from "../types";
 
 interface Props {
@@ -12,14 +12,22 @@ export function RulesView({ telemetry, onAction }: Props) {
   const [adding, setAdding] = useState(false);
   const [cond, setCond] = useState("");
   const [act, setAct] = useState("");
+  const [formError, setFormError] = useState<string | null>(null);
 
   const toggleRule = (id: string) => {
     const updated = rules.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r));
     onAction("rules.update", { rules: updated });
   };
 
+  const deleteRule = (id: string) => {
+    onAction("rules.update", { rules: rules.filter((r) => r.id !== id) });
+  };
+
   const addRule = () => {
-    if (!cond.trim() || !act.trim()) return;
+    if (!cond.trim() || !act.trim()) {
+      setFormError("Isi kondisi dan aksi dulu sebelum menyimpan rule.");
+      return;
+    }
     const entry: RuleEntry = {
       id: `custom_${Date.now()}`,
       condition: cond.trim(),
@@ -29,6 +37,7 @@ export function RulesView({ telemetry, onAction }: Props) {
     onAction("rules.update", { rules: [...rules, entry] });
     setCond("");
     setAct("");
+    setFormError(null);
     setAdding(false);
   };
 
@@ -51,26 +60,50 @@ export function RulesView({ telemetry, onAction }: Props) {
       </div>
 
       {adding && (
-        <div className="rounded-xl border border-accent bg-surface p-3.5 flex items-center gap-2">
-          <input
-            value={cond}
-            onChange={(e) => setCond(e.target.value)}
-            placeholder="Kondisi (mis. Saat malam > 23:00)"
-            className="flex-1 rounded-lg border border-borderline bg-base px-2.5 py-1.5 text-xs text-ink outline-none focus:border-accent"
-          />
-          <ArrowRight className="w-4 h-4 text-muted shrink-0" />
-          <input
-            value={act}
-            onChange={(e) => setAct(e.target.value)}
-            placeholder="Aksi (mis. Mode Tidur)"
-            className="flex-1 rounded-lg border border-borderline bg-base px-2.5 py-1.5 text-xs text-ink outline-none focus:border-accent"
-          />
-          <button
-            onClick={addRule}
-            className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-ink hover:bg-highlight transition"
-          >
-            Save
-          </button>
+        <form
+          className="rounded-xl border border-accent bg-surface p-3.5 space-y-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            addRule();
+          }}
+        >
+          <div className="flex items-center gap-2">
+            <input
+              value={cond}
+              onChange={(e) => setCond(e.target.value)}
+              placeholder="Kondisi (mis. Saat malam > 23:00)"
+              aria-label="Kondisi rule"
+              className="flex-1 rounded-lg border border-borderline bg-base px-2.5 py-1.5 text-xs text-ink outline-none focus:border-accent"
+            />
+            <ArrowRight className="w-4 h-4 text-muted shrink-0" />
+            <input
+              value={act}
+              onChange={(e) => setAct(e.target.value)}
+              placeholder="Aksi (mis. Mode Tidur)"
+              aria-label="Aksi rule"
+              className="flex-1 rounded-lg border border-borderline bg-base px-2.5 py-1.5 text-xs text-ink outline-none focus:border-accent"
+            />
+            <button
+              type="submit"
+              className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-ink hover:bg-highlight transition"
+            >
+              Save
+            </button>
+          </div>
+          {formError && (
+            <p role="alert" className="text-[11px] text-rose-300">
+              {formError}
+            </p>
+          )}
+        </form>
+      )}
+
+      {rules.length === 0 && !adding && (
+        <div className="rounded-xl border border-dashed border-borderline bg-surface/60 px-4 py-8 text-center">
+          <p className="text-sm font-medium text-ink">Belum ada rule</p>
+          <p className="text-xs text-muted mt-1">
+            Tambahkan rule pertama dengan tombol Add Rule di kanan atas.
+          </p>
         </div>
       )}
 
@@ -92,18 +125,31 @@ export function RulesView({ telemetry, onAction }: Props) {
               </span>
             </div>
 
-            <button
-              onClick={() => toggleRule(r.id)}
-              className={`relative h-5 w-9 shrink-0 rounded-full transition ${
-                r.enabled ? "bg-accent" : "bg-borderline"
-              }`}
-            >
-              <span
-                className={`absolute top-0.5 h-4 w-4 rounded-full bg-ink transition-all ${
-                  r.enabled ? "left-4" : "left-0.5"
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                onClick={() => deleteRule(r.id)}
+                title="Hapus rule"
+                aria-label={`Hapus rule ${r.condition}`}
+                className="p-1.5 rounded-lg border border-borderline bg-base text-muted hover:text-rose-400 hover:border-rose-400/50 transition"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={() => toggleRule(r.id)}
+                role="switch"
+                aria-checked={r.enabled}
+                aria-label={`Rule ${r.condition}: ${r.action}`}
+                className={`relative h-5 w-9 shrink-0 rounded-full transition ${
+                  r.enabled ? "bg-accent" : "bg-borderline"
                 }`}
-              />
-            </button>
+              >
+                <span
+                  className={`absolute top-0.5 h-4 w-4 rounded-full bg-ink transition-all ${
+                    r.enabled ? "left-4" : "left-0.5"
+                  }`}
+                />
+              </button>
+            </div>
           </div>
         ))}
       </div>

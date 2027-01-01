@@ -1,5 +1,12 @@
 name: CI (Windows)
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches: [ main, master ]
@@ -9,6 +16,7 @@ on:
 jobs:
   verify:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -27,13 +35,13 @@ jobs:
         run: npm ci && npm run build
 
       - name: Clippy (-D warnings)
-        run: cargo clippy --workspace -- -D warnings
+        run: cargo clippy --workspace --locked -- -D warnings
 
       - name: Workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build release binaries
-        run: cargo build --release -p pet-daemon -p pet-settings
+        run: cargo build --release --locked -p pet-daemon -p pet-settings
 
       - name: Run smoke test
         shell: pwsh
@@ -43,6 +51,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $json = $out | ConvertFrom-Json
           if ($json.gdi_delta -ne 0) { throw "GDI leak detected: $($json.gdi_delta)" }
+          if ($json.user_handles_delta -ne 0) { throw "USER handle leak detected: $($json.user_handles_delta)" }
 
       - name: Build Inno Setup installer
         shell: pwsh

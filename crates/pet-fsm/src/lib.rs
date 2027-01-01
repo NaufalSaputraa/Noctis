@@ -834,7 +834,7 @@ mod tests {
         let right = compute_follow_cursor_vx(500.0, 620.0, FOLLOW_CURSOR_DEADZONE_PX, 80.0);
         let left = compute_follow_cursor_vx(500.0, 300.0, FOLLOW_CURSOR_DEADZONE_PX, 80.0);
         assert!(right > 0.0 && right <= 80.0);
-        assert!(left < 0.0 && left >= -80.0);
+        assert!((-80.0..0.0).contains(&left));
     }
 
     #[test]

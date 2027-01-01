@@ -351,6 +351,9 @@ function ToggleCard({
   return (
     <button
       onClick={onToggle}
+      role="switch"
+      aria-checked={checked}
+      aria-label={title}
       className="flex items-center justify-between gap-2 rounded-xl border border-borderline bg-surface p-3 text-left hover:border-highlight/60 transition"
     >
       <div className="flex items-center gap-2.5 min-w-0">

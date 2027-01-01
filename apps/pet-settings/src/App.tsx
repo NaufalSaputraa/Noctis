@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Sliders, Monitor, Cat, Workflow, Wrench } from "lucide-react";
 import type { DaemonTelemetry } from "./types";
 import { ipcSend } from "./ipc";
@@ -21,22 +21,40 @@ const NAV: { id: TabId; label: string; icon: typeof Sliders }[] = [
 export default function App() {
   const [tab, setTab] = useState<TabId>("control");
   const [telemetry, setTelemetry] = useState<DaemonTelemetry | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // Track where the error came from: a successful background poll must not
+  // erase an action error (e.g. a rejected button click at the bottom of a
+  // long page) before the user has had a chance to read it.
+  const [error, setError] = useState<{ message: string; fromPoll: boolean } | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
 
   const callDaemon = async (
     msgType: string,
     payload: Record<string, unknown> = {},
   ): Promise<DaemonTelemetry | null> => {
+    const fromPoll = msgType === "state.get";
     try {
       const next = await ipcSend(msgType, payload);
-      setTelemetry(next);
-      setError(null);
+      setTelemetry((prev) => ({
+        ...next,
+        // registry_packs only arrives in the registry.list reply; the 1.5s
+        // state.get poll must not wipe the catalog the user is browsing.
+        registry_packs: next.registry_packs ?? prev?.registry_packs,
+      }));
+      // Any success clears a connection (poll) error; only a successful
+      // user action clears an action error.
+      setError((prev) => (!prev || prev.fromPoll || !fromPoll ? null : prev));
       return next;
     } catch (err) {
-      setError(String(err));
+      setError({ message: String(err), fromPoll });
       return null;
     }
   };
+
+  // Each tab is its own page: start at the top instead of inheriting the
+  // previous tab's scroll position.
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0 });
+  }, [tab]);
 
   useEffect(() => {
     void callDaemon("state.get");
@@ -70,6 +88,7 @@ export default function App() {
               return (
                 <button
                   key={item.id}
+                  aria-current={active ? "page" : undefined}
                   onClick={() => setTab(item.id)}
                   className={`w-full flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs font-medium transition ${
                     active
@@ -99,10 +118,20 @@ export default function App() {
       </aside>
 
       {/* Scrollable Right Content Area */}
-      <main className="flex-1 h-full overflow-y-auto p-5">
+      <main ref={mainRef} className="flex-1 h-full overflow-y-auto p-5">
         {error && (
-          <div className="mb-3 rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
-            {error}
+          <div
+            role="alert"
+            className="mb-3 flex items-start justify-between gap-3 rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200"
+          >
+            <span>{error.message}</span>
+            <button
+              onClick={() => setError(null)}
+              aria-label="Tutup pesan error"
+              className="shrink-0 text-rose-200/70 hover:text-rose-100"
+            >
+              ✕
+            </button>
           </div>
         )}
         {!telemetry ? (

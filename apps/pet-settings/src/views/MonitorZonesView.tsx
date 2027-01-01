@@ -148,7 +148,8 @@ export function MonitorZonesView({ telemetry, onAction }: Props) {
                 data-role="delete-zone"
                 onClick={() => removeZone(z.id)}
                 title="Hapus zona"
-                className="opacity-0 group-hover:opacity-100 absolute top-1 right-1 h-5 w-5 rounded-full bg-base/90 border border-highlight/70 text-ink flex items-center justify-center hover:bg-accent transition"
+                aria-label={`Hapus zona ${z.label}`}
+                className="opacity-0 group-hover:opacity-100 focus:opacity-100 absolute top-1 right-1 h-5 w-5 rounded-full bg-base/90 border border-highlight/70 text-ink flex items-center justify-center hover:bg-accent transition"
               >
                 <X className="w-3 h-3 pointer-events-none" />
               </button>

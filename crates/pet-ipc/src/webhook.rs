@@ -36,25 +36,20 @@ impl WebhookAction {
     }
 }
 
-/// Generates a 256-bit (64 hex chars) CSPRNG secret token via Win32 `BCryptGenRandom`.
-pub fn generate_webhook_token() -> String {
+/// Generates a 256-bit (64 hex chars) CSPRNG secret token via Win32
+/// `BCryptGenRandom`. Fails closed: a predictable time-derived fallback
+/// token would be worse than no webhook at all.
+pub fn generate_webhook_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     let status = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
     if status.is_err() {
-        // Fallback should never happen on modern Windows; still avoid panicking.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        for (i, b) in bytes.iter_mut().enumerate() {
-            *b = ((now >> ((i % 16) * 4)) as u8).wrapping_add(i as u8);
-        }
+        return Err(format!("BCryptGenRandom failed: {status:?}"));
     }
     let mut out = String::with_capacity(64);
     for b in bytes {
         out.push_str(&format!("{b:02x}"));
     }
-    out
+    Ok(out)
 }
 
 /// Constant-time string comparison to avoid timing side-channels on `X-Pet-Token`.
@@ -337,10 +332,30 @@ fn handle_connection(
     let mut headers = HashMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            // Duplicate headers are a parser-differential smuggling vector
+            // (e.g. two Content-Length / X-Pet-Token values): reject.
+            if headers
+                .insert(k.trim().to_ascii_lowercase(), v.trim().to_string())
+                .is_some()
+            {
+                write_response(stream, 400, "Bad Request", r#"{"ok":false,"error":"duplicate_header"}"#);
+                return;
+            }
         }
     }
-    let body = &buf[he + 4..];
+    // Body is exactly Content-Length bytes; reject truncated/incomplete bodies
+    // and ignore trailing/pipelined bytes beyond Content-Length.
+    let content_len = parse_content_length(&head);
+    let body_start = he + 4;
+    let Some(body_end) = body_start.checked_add(content_len) else {
+        write_response(stream, 400, "Bad Request", r#"{"ok":false,"error":"incomplete_body"}"#);
+        return;
+    };
+    if buf.len() < body_end {
+        write_response(stream, 400, "Bad Request", r#"{"ok":false,"error":"incomplete_body"}"#);
+        return;
+    }
+    let body = &buf[body_start..body_end];
     let decision = validate_webhook_request(method, path, port, &headers, body, expected_token);
     if let Some(action) = decision.action {
         callback(action);
@@ -388,7 +403,7 @@ mod tests {
 
     #[test]
     fn webhook_blocks_dns_rebinding_csrf_bad_token_and_large_body() {
-        let token = generate_webhook_token();
+        let token = generate_webhook_token().expect("CSPRNG token");
         assert_eq!(token.len(), 64);
         let body = br#"{"action":"celebrate"}"#;
 
@@ -438,7 +453,7 @@ mod tests {
 
     #[test]
     fn webhook_server_roundtrip_and_rate_limit() {
-        let token = generate_webhook_token();
+        let token = generate_webhook_token().expect("CSPRNG token");
         let hits = Arc::new(Mutex::new(0usize));
         let hits_clone = Arc::clone(&hits);
         let srv = LocalWebhookServer::start(
@@ -462,5 +477,33 @@ mod tests {
         stream.read_to_string(&mut resp).expect("read");
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
         assert_eq!(*hits.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn webhook_server_rejects_short_body() {
+        let token = generate_webhook_token().expect("CSPRNG token");
+        let hits = Arc::new(Mutex::new(0usize));
+        let hits_clone = Arc::clone(&hits);
+        let srv = LocalWebhookServer::start(
+            0,
+            token.clone(),
+            Arc::new(move |_| {
+                *hits_clone.lock().unwrap() += 1;
+            }),
+        )
+        .expect("start loopback webhook");
+        let port = srv.port();
+
+        let body = r#"{"action":"celebrate"}"#;
+        let req = format!(
+            "POST /v1/trigger HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Pet-Token: {token}\r\nContent-Length: 50\r\n\r\n{body}"
+        );
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream.write_all(req.as_bytes()).expect("write");
+        stream.shutdown(std::net::Shutdown::Write).expect("shutdown write");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).expect("read");
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {resp}");
+        assert_eq!(*hits.lock().unwrap(), 0);
     }
 }

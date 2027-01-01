@@ -12,6 +12,11 @@ pub const MAX_UNCOMPRESSED_BYTES: u64 = 15 * 1024 * 1024; // 15 MB
 pub const MAX_FILE_COUNT: usize = 150;
 pub const MAX_COMPRESSION_RATIO: u64 = 50;
 pub const MAX_IMAGE_DIM: u32 = 2048;
+/// Cap on total decoded sprite pixels across a pack (~128 MiB RGBA worst
+/// case). Per-image dimension caps alone allow 24 x 2048x2048 textures.
+pub const MAX_TOTAL_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
+/// A .petpack larger than this cannot be valid (uncompressed cap is 15 MiB).
+pub const MAX_PACK_FILE_BYTES: u64 = MAX_UNCOMPRESSED_BYTES + 1024 * 1024;
 
 const ALLOWED_EXTENSIONS: &[&str] = &["toml", "png", "svg", "ogg", "wav", "txt"];
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
@@ -116,6 +121,14 @@ pub fn validate_entry_path(raw: &str) -> Result<String, PackError> {
         if part.is_empty() || *part == "." || *part == ".." {
             return Err(PackError::PathTraversal(raw.to_string()));
         }
+        // Windows strips trailing dots/spaces and forbids these characters;
+        // accepting them creates name-aliasing if a pack is ever extracted.
+        if part.ends_with('.')
+            || part.ends_with(' ')
+            || part.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*' ) || (c as u32) < 0x20)
+        {
+            return Err(PackError::PathTraversal(raw.to_string()));
+        }
         // Check Windows reserved device names (ignoring extension after first dot).
         let stem = part.split('.').next().unwrap_or(part).trim_end();
         if WINDOWS_RESERVED_NAMES
@@ -166,6 +179,14 @@ pub fn validate_asset_bytes(normalized_path: &str, bytes: &[u8]) -> Result<(), P
         "toml" | "txt" => Ok(()),
         _ => Err(PackError::ForbiddenExtension(normalized_path.to_string())),
     }
+}
+
+
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let decoder = png::Decoder::new(Cursor::new(bytes));
+    let reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    Some((info.width, info.height))
 }
 
 pub fn validate_png(path: &str, bytes: &[u8]) -> Result<(), PackError> {
@@ -239,6 +260,7 @@ pub fn load_petpack_from_bytes(bytes: &[u8]) -> Result<LoadedPetPack, PackError>
     }
 
     let mut total_uncompressed: u64 = 0;
+    let mut total_image_pixels: u64 = 0;
     let mut assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
 
     for i in 0..archive.len() {
@@ -285,6 +307,22 @@ pub fn load_petpack_from_bytes(bytes: &[u8]) -> Result<LoadedPetPack, PackError>
         total_uncompressed += actual_size;
 
         validate_asset_bytes(&normalized, &buf)?;
+        if normalized.to_ascii_lowercase().ends_with(".png") {
+            if let Some((w, h)) = png_dimensions(&buf) {
+                total_image_pixels = total_image_pixels.saturating_add(u64::from(w) * u64::from(h));
+                if total_image_pixels > MAX_TOTAL_IMAGE_PIXELS {
+                    return Err(PackError::ImageTooLarge(normalized));
+                }
+            }
+        }
+        // Duplicate (or case-variant) entries must not silently overwrite
+        // an earlier manifest/asset: last-wins is an impersonation vector.
+        let key = normalized.to_ascii_lowercase();
+        if assets.keys().any(|k| k.to_ascii_lowercase() == key) {
+            return Err(PackError::PathTraversal(format!(
+                "duplicate entry in pack: {normalized}"
+            )));
+        }
         assets.insert(normalized, buf);
     }
 
@@ -307,7 +345,17 @@ pub fn load_petpack_from_bytes(bytes: &[u8]) -> Result<LoadedPetPack, PackError>
 
 /// Safe entrypoint that logs errors and falls back to the built-in default pet on any failure.
 pub fn load_petpack_or_fallback(path: &Path) -> PackLoadOutcome {
-    match fs::read(path).map_err(PackError::from).and_then(|b| load_petpack_from_bytes(&b)) {
+    // Never read an unbounded local file into RAM before the sandbox runs.
+    let read_capped = (|| -> Result<Vec<u8>, PackError> {
+        let file = fs::File::open(path)?;
+        let mut buf = Vec::new();
+        file.take(MAX_PACK_FILE_BYTES + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_PACK_FILE_BYTES {
+            return Err(PackError::SizeLimitExceeded);
+        }
+        Ok(buf)
+    })();
+    match read_capped.and_then(|b| load_petpack_from_bytes(&b)) {
         Ok(pack) => PackLoadOutcome::Loaded(Box::new(pack)),
         Err(err) => {
             let reason = err.to_string();

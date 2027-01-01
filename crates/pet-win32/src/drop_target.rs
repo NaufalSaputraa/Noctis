@@ -4,7 +4,7 @@ use std::sync::mpsc::Sender;
 use windows::core::{implement, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, POINTL, WPARAM};
 use windows::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{
     IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop,
     ReleaseStgMedium, RevokeDragDrop, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
@@ -136,6 +136,11 @@ fn extract_files(data_obj: &IDataObject) -> Vec<PathBuf> {
     let mut files = Vec::new();
     unsafe {
         if let Ok(mut medium) = data_obj.GetData(&fmt) {
+            // Never reinterpret the STGMEDIUM union without checking tymed.
+            if medium.tymed != TYMED_HGLOBAL.0 as u32 {
+                ReleaseStgMedium(&mut medium);
+                return files;
+            }
             let hdrop = HDROP(medium.u.hGlobal.0);
             let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
             for i in 0..count {
@@ -165,12 +170,18 @@ fn extract_text(data_obj: &IDataObject) -> Option<String> {
     };
     unsafe {
         let mut medium = data_obj.GetData(&fmt).ok()?;
+        if medium.tymed != TYMED_HGLOBAL.0 as u32 {
+            ReleaseStgMedium(&mut medium);
+            return None;
+        }
         let ptr = GlobalLock(medium.u.hGlobal) as *const u16;
         let result = if ptr.is_null() {
             None
         } else {
+            // Bound by the real allocation size, not an assumed cap.
+            let max_units = (GlobalSize(medium.u.hGlobal) / 2).min(16_384);
             let mut len = 0usize;
-            while len < 16_384 && *ptr.add(len) != 0 {
+            while len < max_units && *ptr.add(len) != 0 {
                 len += 1;
             }
             let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));

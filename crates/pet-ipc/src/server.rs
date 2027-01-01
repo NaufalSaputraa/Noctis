@@ -96,7 +96,9 @@ impl Drop for NamedPipeServer {
 
 fn run_server_loop(pipe: HANDLE, _pipe_name: &str, stop: Arc<AtomicBool>, handler: RequestHandler) {
     let mut read_buf = vec![0u8; 4096];
-    let mut line_acc = String::new();
+    // Byte accumulator: a multibyte UTF-8 char may straddle the 4096-byte
+    // read chunk, so decode only complete lines.
+    let mut line_acc: Vec<u8> = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
         let connected = unsafe { ConnectNamedPipe(pipe, None) };
@@ -138,30 +140,32 @@ fn run_server_loop(pipe: HANDLE, _pipe_name: &str, stop: Arc<AtomicBool>, handle
                 break;
             }
 
-            let chunk = match std::str::from_utf8(&read_buf[..bytes_read as usize]) {
-                Ok(s) => s,
-                Err(_) => {
-                    let _ = write_envelope(pipe, &IpcEnvelope::err("invalid UTF-8"));
-                    break;
-                }
-            };
-            line_acc.push_str(chunk);
+            line_acc.extend_from_slice(&read_buf[..bytes_read as usize]);
 
             if line_acc.len() > MAX_NDJSON_LINE_BYTES * 2 {
                 let _ = write_envelope(pipe, &IpcEnvelope::err("line buffer overflow"));
                 break;
             }
 
-            while let Some(pos) = line_acc.find('\n') {
-                let line = line_acc[..pos].to_string();
-                line_acc.drain(..=pos);
-                let reply = match IpcEnvelope::decode_ndjson_line(&line) {
-                    Ok(env) => handler(client_pid, env),
-                    Err(err) => IpcEnvelope::err(err),
+            let mut desynced = false;
+            while let Some(pos) = line_acc.iter().position(|b| *b == b'\n') {
+                let raw_line: Vec<u8> = line_acc.drain(..=pos).collect();
+                let reply = match std::str::from_utf8(&raw_line) {
+                    Ok(line) => match IpcEnvelope::decode_ndjson_line(line) {
+                        Ok(env) => handler(client_pid, env),
+                        Err(err) => IpcEnvelope::err(err),
+                    },
+                    Err(_) => IpcEnvelope::err("invalid UTF-8"),
                 };
                 if write_envelope(pipe, &reply).is_err() {
+                    // Framing is desynced (client waits for a reply that
+                    // will never arrive): close the whole connection.
+                    desynced = true;
                     break;
                 }
+            }
+            if desynced {
+                break;
             }
         }
 
@@ -173,12 +177,19 @@ fn run_server_loop(pipe: HANDLE, _pipe_name: &str, stop: Arc<AtomicBool>, handle
 }
 
 fn write_envelope(pipe: HANDLE, env: &IpcEnvelope) -> io::Result<()> {
-    let line = env
-        .encode_ndjson_line()
-        .map_err(io::Error::other)?;
-    let mut written: u32 = 0;
-    unsafe {
-        WriteFile(pipe, Some(line.as_bytes()), Some(&mut written), None)
-            .map_err(|e| io::Error::other(format!("WriteFile failed: {e}")))
+    let line = env.encode_ndjson_line().map_err(io::Error::other)?;
+    let bytes = line.as_bytes();
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let mut written: u32 = 0;
+        unsafe {
+            WriteFile(pipe, Some(&bytes[offset..]), Some(&mut written), None)
+                .map_err(|e| io::Error::other(format!("WriteFile failed: {e}")))?;
+        }
+        if written == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "pipe write returned 0"));
+        }
+        offset += written as usize;
     }
+    Ok(())
 }
