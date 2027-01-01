@@ -59,7 +59,7 @@ export default function App() {
               <div className="text-xs font-semibold tracking-tight text-ink truncate">
                 Noctis
               </div>
-              <div className="text-[10px] text-muted truncate">Control Studio v1.1</div>
+              <div className="text-[10px] text-muted truncate">Control Studio v1.2</div>
             </div>
           </div>
 

@@ -4,7 +4,7 @@ use serde_json::Value;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\pet_companion_v1";
 pub const IPC_VERSION: u32 = 1;
-pub const MAX_NDJSON_LINE_BYTES: usize = 64 * 1024;
+pub const MAX_NDJSON_LINE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IpcEnvelope {
@@ -72,6 +72,8 @@ pub struct InstalledPackInfo {
     pub description: String,
     pub accent_hex: String,
     pub is_builtin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

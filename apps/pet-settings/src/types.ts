@@ -28,6 +28,7 @@ export interface InstalledPackInfo {
   description: string;
   accent_hex: string;
   is_builtin: boolean;
+  preview_data_url?: string;
 }
 
 export interface PetProfile {
@@ -139,6 +140,12 @@ export interface AppConfig {
   pocket: PocketItem[];
   onboarding_completed: boolean;
   run_at_startup: boolean;
+  show_speech_bubbles?: boolean;
+  show_music_lyrics?: boolean;
+  ghost_mode?: boolean;
+  follow_cursor?: boolean;
+  placement_mode?: string;
+  cursor_dodge?: boolean;
   registry_url: string;
 }
 

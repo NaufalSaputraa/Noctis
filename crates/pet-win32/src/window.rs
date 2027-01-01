@@ -7,7 +7,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
     IsWindow, LoadCursorW, RegisterClassExW, SetCursor, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    ShowWindow, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, IDC_ARROW, MA_NOACTIVATE,
+    SetWindowPos, ShowWindow, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE,
+    HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, UPDATE_LAYERED_WINDOW_FLAGS, WDA_EXCLUDEFROMCAPTURE,
     WDA_NONE, WM_MOUSEACTIVATE, WM_SETCURSOR, WNDCLASSEXW, WNDPROC, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -218,6 +219,15 @@ impl PetWindow {
                 };
                 let _ = SetWindowDisplayAffinity(self.hwnd, affinity);
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
             } else {
                 let _ = SetWindowDisplayAffinity(self.hwnd, WDA_NONE);
                 let _ = ShowWindow(self.hwnd, SW_HIDE);

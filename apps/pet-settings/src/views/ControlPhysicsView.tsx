@@ -1,4 +1,4 @@
-import { ArrowDownToLine, RotateCcw, Shield, Volume2, VolumeX, Layers, Sparkles, Moon, Zap } from "lucide-react";
+import { ArrowDownToLine, RotateCcw, Shield, Volume2, VolumeX, Layers, Sparkles, Moon, Zap, MessageCircle, Music, Ghost, MousePointer, LayoutGrid, Move } from "lucide-react";
 import type { DaemonTelemetry } from "../types";
 
 interface Props {
@@ -88,6 +88,44 @@ export function ControlPhysicsView({ telemetry, onAction }: Props) {
             </button>
           );
         })}
+      </div>
+
+      {/* Placement Zone Selector */}
+      <div className="rounded-xl border border-borderline bg-surface p-4 space-y-3">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <LayoutGrid className="w-4 h-4 text-highlight" />
+            <h2 className="text-sm font-medium text-ink">Placement Zone</h2>
+          </div>
+          <span className="text-[11px] text-muted">
+            Pilih area hidup pet supaya tidak menutupi input chat/IDE
+          </span>
+        </div>
+        <div className="grid grid-cols-3 gap-2">
+          {[
+            { id: "auto", label: "Auto (Smart)" },
+            { id: "top_right", label: "Top Right" },
+            { id: "top_left", label: "Top Left" },
+            { id: "bottom_right", label: "Bottom Right" },
+            { id: "bottom_floor", label: "Bottom Floor" },
+            { id: "window_perch", label: "Window Perch" },
+          ].map((zone) => {
+            const active = (config.placement_mode ?? "auto") === zone.id;
+            return (
+              <button
+                key={zone.id}
+                onClick={() => onAction("toggles.set", { placement_mode: zone.id })}
+                className={`rounded-lg border px-2.5 py-2 text-xs font-medium transition ${
+                  active
+                    ? "border-accent bg-accent/20 text-ink shadow-[0_0_0_1px_rgba(99,102,241,0.35)]"
+                    : "border-borderline bg-base text-muted hover:text-ink hover:border-highlight/60"
+                }`}
+              >
+                {zone.label}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {/* Interactive Physics Controls */}
@@ -230,6 +268,51 @@ export function ControlPhysicsView({ telemetry, onAction }: Props) {
               onAction("toggles.set", { run_at_startup: !config.run_at_startup });
             }
           }}
+        />
+        <ToggleCard
+          icon={<MessageCircle className="w-4 h-4 text-highlight" />}
+          title="Show Speech Bubbles"
+          subtitle="Sapaan & status mikro (senyap di Deep Focus)"
+          checked={config.show_speech_bubbles !== false}
+          onToggle={() =>
+            onAction("toggles.set", {
+              show_speech_bubbles: !(config.show_speech_bubbles !== false),
+            })
+          }
+        />
+        <ToggleCard
+          icon={<Music className="w-4 h-4 text-highlight" />}
+          title="Live Music Lyrics"
+          subtitle="Lirik sinkron via SMTC + LRCLIB HTTPS"
+          checked={config.show_music_lyrics !== false}
+          onToggle={() =>
+            onAction("toggles.set", {
+              show_music_lyrics: !(config.show_music_lyrics !== false),
+            })
+          }
+        />
+        <ToggleCard
+          icon={<Ghost className="w-4 h-4 text-highlight" />}
+          title="Ghost Mode (Click-Through)"
+          subtitle="Transparan 45%, klik menembus ke IDE"
+          checked={Boolean(config.ghost_mode)}
+          onToggle={() => onAction("toggles.set", { ghost_mode: !config.ghost_mode })}
+        />
+        <ToggleCard
+          icon={<MousePointer className="w-4 h-4 text-highlight" />}
+          title="Follow Cursor"
+          subtitle="Pet mengikuti kursor (deadzone aman 72 px)"
+          checked={Boolean(config.follow_cursor)}
+          onToggle={() => onAction("toggles.set", { follow_cursor: !config.follow_cursor })}
+        />
+        <ToggleCard
+          icon={<Move className="w-4 h-4 text-highlight" />}
+          title="Smart Cursor Dodge"
+          subtitle="Minggir ringan saat kursor cepat mendekat"
+          checked={config.cursor_dodge !== false}
+          onToggle={() =>
+            onAction("toggles.set", { cursor_dodge: !(config.cursor_dodge !== false) })
+          }
         />
       </div>
 

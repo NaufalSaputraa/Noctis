@@ -7,7 +7,25 @@ use tiny_skia::{
 };
 
 pub mod sprite;
-pub use sprite::SpriteSheetPack;
+pub use sprite::{encode_preview_thumbnail_data_url, SpriteSheetPack};
+
+/// Localized vertical hitbox zone relative to the sprite's opaque content bbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitZone {
+    None,
+    Head,
+    Body,
+}
+
+/// Computes an elastic micro-squash `(scale_x, scale_y)` curve over transition progress `t ∈ [0, 1]`.
+pub fn transition_micro_squash(t: f32) -> (f32, f32) {
+    if t <= 0.0 || t >= 1.0 {
+        return (1.0, 1.0);
+    }
+    let env = (1.0 - t) * (1.0 - t);
+    let e = env * (t * std::f32::consts::PI * 1.5).sin() * 0.08;
+    (1.0 + e, 1.0 - e)
+}
 
 /// Literal background utility animation rendered directly on Noctis (v0.9.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -65,6 +83,9 @@ pub struct RenderPose {
     pub head_bob: f32,
     pub walk_cycle: f32,
     pub drag_tilt: f32,
+    pub bass_pulse: f32,
+    pub transition_t: f32,
+    pub is_singing: bool,
     pub accent_rgba: [u8; 4],
 }
 
@@ -94,6 +115,9 @@ impl Default for RenderPose {
             head_bob: 0.0,
             walk_cycle: 0.0,
             drag_tilt: 0.0,
+            bass_pulse: 0.0,
+            transition_t: 1.0,
+            is_singing: false,
             accent_rgba: [0x63, 0x66, 0xF1, 0xFF],
         }
     }
@@ -103,6 +127,7 @@ impl Default for RenderPose {
 pub struct PetCanvas {
     pixmap: Pixmap,
     hit_mask: Vec<u8>,
+    content_y_bounds: Option<(u32, u32)>,
     bgra_buffer: Vec<u8>,
 }
 
@@ -113,6 +138,7 @@ impl PetCanvas {
         Some(Self {
             pixmap,
             hit_mask: vec![0; pixel_count],
+            content_y_bounds: None,
             bgra_buffer: vec![0; pixel_count * 4],
         })
     }
@@ -158,6 +184,23 @@ impl PetCanvas {
         }
         let idx = (y as usize) * (w as usize) + (x as usize);
         self.hit_mask[idx] >= HITBOX_ALPHA_THRESHOLD
+    }
+
+    /// Returns whether `(x, y)` hits the Head (upper 45% of content bbox), Body (lower 55%), or None.
+    pub fn hit_zone(&self, x: i32, y: i32) -> HitZone {
+        if !self.is_hit(x, y) {
+            return HitZone::None;
+        }
+        let Some((min_y, max_y)) = self.content_y_bounds else {
+            return HitZone::Body;
+        };
+        let span = max_y.saturating_sub(min_y).max(1) as f32;
+        let rel = (y as f32 - min_y as f32) / span;
+        if rel <= 0.45 {
+            HitZone::Head
+        } else {
+            HitZone::Body
+        }
     }
 
     /// Renders Noctis the Cyber Cat with a default neutral pose and 1px dynamic rim outline.
@@ -842,7 +885,7 @@ impl PetCanvas {
         // Snapshot body alpha into hit_mask BEFORE adding the 1px rim outline.
         let width = self.pixmap.width() as usize;
         let height = self.pixmap.height() as usize;
-        snapshot_hit_mask(&self.pixmap, &mut self.hit_mask);
+        self.content_y_bounds = snapshot_hit_mask(&self.pixmap, &mut self.hit_mask);
 
         // Apply 1px dynamic rim outline on transparent pixels 4-adjacent to the body silhouette.
         let rim_a = rim_rgba[3];
@@ -882,6 +925,18 @@ impl PetCanvas {
         pack: &SpriteSheetPack,
         state_key: &str,
         pose: &RenderPose,
+        rim_rgba: [u8; 4],
+        thumb: Option<&HeldThumbnail>,
+    ) {
+        self.render_sprite_pose_with_transition(pack, state_key, None, pose, rim_rgba, thumb);
+    }
+
+    pub fn render_sprite_pose_with_transition(
+        &mut self,
+        pack: &SpriteSheetPack,
+        state_key: &str,
+        _prev_state_key: Option<&str>,
+        pose: &RenderPose,
         _rim_rgba: [u8; 4],
         thumb: Option<&HeldThumbnail>,
     ) {
@@ -909,10 +964,32 @@ impl PetCanvas {
             1.0
         };
 
-        // Idle breathing (±2% squash-stretch) + music head-bob + stomp/walk hops.
+        // Idle breathing (±2% squash-stretch) + smooth rhythmic groove nod + stomp/walk hops.
         let breath = (pose.phase * 1.15).sin() * 0.02;
-        let music_bounce = if state_key == "vibing_music" || state_key == "petted" {
-            pose.head_bob.abs() * 0.03
+        let bass = if state_key == "vibing_music" {
+            pose.bass_pulse.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let groove = if state_key == "vibing_music" {
+            (pose.phase * 2.4).sin().abs()
+        } else {
+            0.0
+        };
+        let music_sway = if state_key == "vibing_music" {
+            (pose.phase * 1.2).sin() * 0.042
+        } else {
+            0.0
+        };
+        let sing_pulse = if pose.is_singing && state_key == "vibing_music" {
+            (pose.phase * 5.2).sin().abs() * 0.015
+        } else {
+            0.0
+        };
+        let music_bounce = if state_key == "vibing_music" {
+            groove * 0.018 + bass * 0.022 + sing_pulse
+        } else if state_key == "petted" {
+            pose.head_bob.abs() * 0.022
         } else {
             0.0
         };
@@ -921,8 +998,14 @@ impl PetCanvas {
         } else {
             0.0
         };
-        let walk_hop = if pose.walk_cycle > 0.0 {
-            -((pose.walk_cycle.sin().abs()) * 4.5 * s)
+        let is_walking = state_key.starts_with("walk_");
+        let walk_hop = if is_walking && pose.walk_cycle > 0.0 {
+            -((pose.walk_cycle.sin().abs()) * 3.5 * s)
+        } else {
+            0.0
+        };
+        let walk_skew = if is_walking && pose.walk_cycle > 0.0 {
+            pose.walk_cycle.cos() * 0.032
         } else {
             0.0
         };
@@ -931,8 +1014,10 @@ impl PetCanvas {
         } else {
             0.0
         };
-        let bob_y = (if state_key == "vibing_music" || state_key == "petted" {
-            -pose.head_bob.abs() * 6.0 * s
+        let bob_y = (if state_key == "vibing_music" {
+            -(groove * 3.2 + bass * 2.6) * s
+        } else if state_key == "petted" {
+            -pose.head_bob.abs() * 4.0 * s
         } else {
             0.0
         }) + stomp_y
@@ -942,13 +1027,17 @@ impl PetCanvas {
             pose.rare_quirk_phase.sin() * 0.10
         } else if pose.drag_tilt.abs() > 0.001 {
             pose.drag_tilt.clamp(-0.22, 0.22)
+        } else if state_key == "vibing_music" {
+            music_sway
         } else {
-            0.0
+            walk_skew
         };
 
         let foot_y = h - 6.0 * s;
-        let scale_x = fit_scale * pose.squash_x * flip_x * (1.0 - breath * 0.65 + music_bounce * 0.5);
-        let scale_y = fit_scale * pose.squash_y * (1.0 + breath + music_bounce);
+        let (tr_sx, tr_sy) = transition_micro_squash(pose.transition_t);
+        let scale_x =
+            fit_scale * pose.squash_x * tr_sx * flip_x * (1.0 - breath * 0.65 + music_bounce * 0.5);
+        let scale_y = fit_scale * pose.squash_y * tr_sy * (1.0 + breath + music_bounce);
 
         let tx = Transform::from_translate(-sw * 0.5, -sh)
             .post_concat(Transform::from_skew(quirk_skew, 0.0))
@@ -1007,17 +1096,40 @@ impl PetCanvas {
         }
 
         // Accurate hitbox directly from sprite alpha (`alpha >= HITBOX_ALPHA_THRESHOLD`)
-        snapshot_hit_mask(&self.pixmap, &mut self.hit_mask);
+        self.content_y_bounds = snapshot_hit_mask(&self.pixmap, &mut self.hit_mask);
+
+        // Floating click-through mini emote particles (never inflate hitbox)
+        let emote_key = if pose.show_headphones && state_key != "vibing_music" && state_key != "petted" {
+            "vibing_music"
+        } else {
+            state_key
+        };
+        draw_sprite_emotes(&mut self.pixmap, emote_key, cx, cy, s, pose.phase, pose.accent_rgba);
+
         rgba_to_bgra(&self.pixmap, &mut self.bgra_buffer);
     }
 }
 
-fn snapshot_hit_mask(pixmap: &Pixmap, hit_mask: &mut [u8]) {
+fn snapshot_hit_mask(pixmap: &Pixmap, hit_mask: &mut [u8]) -> Option<(u32, u32)> {
     let src = pixmap.data();
-    let count = (pixmap.width() as usize) * (pixmap.height() as usize);
-    for i in 0..count {
-        hit_mask[i] = src[i * 4 + 3];
+    let w = pixmap.width() as usize;
+    let h = pixmap.height() as usize;
+    let mut min_y: Option<u32> = None;
+    let mut max_y: Option<u32> = None;
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let idx = row + x;
+            let a = src[idx * 4 + 3];
+            hit_mask[idx] = a;
+            if a >= HITBOX_ALPHA_THRESHOLD {
+                let yu = y as u32;
+                min_y = Some(min_y.map_or(yu, |m| m.min(yu)));
+                max_y = Some(max_y.map_or(yu, |m| m.max(yu)));
+            }
+        }
     }
+    min_y.zip(max_y)
 }
 
 fn rgba_to_bgra(pixmap: &Pixmap, bgra_buffer: &mut [u8]) {
@@ -1029,6 +1141,130 @@ fn rgba_to_bgra(pixmap: &Pixmap, bgra_buffer: &mut [u8]) {
         bgra_buffer[o + 1] = src[o + 1];
         bgra_buffer[o + 2] = src[o];
         bgra_buffer[o + 3] = src[o + 3];
+    }
+}
+
+fn draw_sprite_emotes(
+    pixmap: &mut Pixmap,
+    state_key: &str,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    phase: f32,
+    accent: [u8; 4],
+) {
+    match state_key {
+        "petted" => {
+            // 3 rising rosy hearts
+            for i in 0..3 {
+                let t = (phase * 0.65 + i as f32 * 0.33).fract();
+                let alpha = ((1.0 - t) * (t * 6.0).min(1.0) * 235.0) as u8;
+                if alpha < 12 {
+                    continue;
+                }
+                let hx = cx + ((i as f32 - 1.0) * 32.0 + (phase * 2.4 + i as f32 * 1.9).sin() * 8.0) * s;
+                let hy = cy - (58.0 + t * 54.0) * s;
+                let hs = (0.75 + (1.0 - t) * 0.35) * s;
+                let mut paint = Paint::default();
+                paint.set_color(Color::from_rgba8(0xFB, 0x71, 0x85, alpha));
+                paint.anti_alias = true;
+                fill_ellipse_tx(pixmap, hx - 4.0 * hs, hy, 4.8 * hs, 4.8 * hs, &paint, Transform::identity());
+                fill_ellipse_tx(pixmap, hx + 4.0 * hs, hy, 4.8 * hs, 4.8 * hs, &paint, Transform::identity());
+                fill_triangle_tx(
+                    pixmap,
+                    [
+                        (hx - 8.4 * hs, hy + 1.6 * hs),
+                        (hx + 8.4 * hs, hy + 1.6 * hs),
+                        (hx, hy + 11.0 * hs),
+                    ],
+                    &paint,
+                    Transform::identity(),
+                );
+            }
+        }
+        "vibing_music" => {
+            // 2 rising musical notes
+            for i in 0..2 {
+                let t = (phase * 0.55 + i as f32 * 0.5).fract();
+                let alpha = ((1.0 - t) * (t * 6.0).min(1.0) * 235.0) as u8;
+                if alpha < 12 {
+                    continue;
+                }
+                let side = if i == 0 { -1.0_f32 } else { 1.0_f32 };
+                let nx = cx + side * (56.0 + (phase * 3.0 + i as f32 * 2.0).sin() * 7.0) * s;
+                let ny = cy - (48.0 + t * 52.0) * s;
+                let mut paint = Paint::default();
+                paint.set_color(Color::from_rgba8(accent[0], accent[1], accent[2], alpha));
+                paint.anti_alias = true;
+                fill_ellipse_tx(pixmap, nx, ny, 5.2 * s, 3.9 * s, &paint, Transform::identity());
+                let stroke = Stroke {
+                    width: 2.6 * s,
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                };
+                let mut pb = PathBuilder::new();
+                pb.move_to(nx + 4.2 * s, ny);
+                pb.line_to(nx + 4.2 * s, ny - 15.0 * s);
+                pb.line_to(nx + 11.5 * s, ny - 11.5 * s);
+                if let Some(p) = pb.finish() {
+                    pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
+                }
+            }
+        }
+        "celebrate" | "wave" => {
+            let count = if state_key == "celebrate" { 4 } else { 2 };
+            let offsets = [(-58.0, -56.0), (58.0, -64.0), (-36.0, -92.0), (36.0, -94.0)];
+            for (i, &(ox, oy)) in offsets.iter().take(count).enumerate() {
+                let pulse = ((phase * 3.6 + i as f32 * 1.4).sin() * 0.5 + 0.5).max(0.18);
+                let r = (7.0 + pulse * 6.5) * s;
+                let sx = cx + ox * s;
+                let sy = cy + oy * s - pulse * 10.0 * s;
+                let alpha = (pulse * 240.0) as u8;
+                let mut paint = Paint::default();
+                paint.set_color(Color::from_rgba8(0xFE, 0xF0, 0x8A, alpha));
+                paint.anti_alias = true;
+                let mut pb = PathBuilder::new();
+                pb.move_to(sx, sy - r);
+                pb.quad_to(sx + r * 0.18, sy - r * 0.18, sx + r, sy);
+                pb.quad_to(sx + r * 0.18, sy + r * 0.18, sx, sy + r);
+                pb.quad_to(sx - r * 0.18, sy + r * 0.18, sx - r, sy);
+                pb.quad_to(sx - r * 0.18, sy - r * 0.18, sx, sy - r);
+                pb.close();
+                if let Some(star) = pb.finish() {
+                    pixmap.fill_path(&star, &paint, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+        }
+        "sleep" => {
+            // 3 drifting Zzz glyphs
+            for i in 0..3 {
+                let t = (phase * 0.32 + i as f32 * 0.33).fract();
+                let alpha = ((1.0 - t) * (t * 5.0).min(1.0) * 220.0) as u8;
+                if alpha < 12 {
+                    continue;
+                }
+                let zx = cx + (30.0 + t * 44.0) * s;
+                let zy = cy - (56.0 + t * 50.0) * s;
+                let sz = (4.8 + t * 4.2) * s;
+                let mut paint = Paint::default();
+                paint.set_color(Color::from_rgba8(0xE0, 0xE7, 0xFF, alpha));
+                paint.anti_alias = true;
+                let stroke = Stroke {
+                    width: 2.3 * s,
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                };
+                let mut pb = PathBuilder::new();
+                pb.move_to(zx - sz, zy - sz);
+                pb.line_to(zx + sz, zy - sz);
+                pb.line_to(zx - sz, zy + sz);
+                pb.line_to(zx + sz, zy + sz);
+                if let Some(p) = pb.finish() {
+                    pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1321,6 +1557,68 @@ fn fill_triangle_tx(
 mod tests {
     use super::*;
     use pet_core::DEFAULT_RIM_RGBA;
+
+    #[test]
+    fn sprite_pose_renders_floating_emote_particles() {
+        let mut pm = Pixmap::new(32, 32).expect("pixmap");
+        pm.fill(Color::from_rgba8(0xAA, 0xAA, 0xAA, 0xFF));
+        let png = pm.encode_png().expect("encode png");
+        let pack = SpriteSheetPack::from_png_entries(
+            "test".to_string(),
+            true,
+            &[("idle".to_string(), png)],
+        )
+        .expect("pack");
+
+        let pose = RenderPose {
+            phase: 0.65,
+            ..RenderPose::default()
+        };
+        let mut c_base = PetCanvas::new(128, 128).expect("canvas");
+        c_base.render_sprite_pose(&pack, "idle", &pose, DEFAULT_RIM_RGBA, None);
+        let base_px = c_base.bgra_pixels().to_vec();
+
+        for state in ["petted", "vibing_music", "celebrate", "sleep"] {
+            let mut c_em = PetCanvas::new(128, 128).expect("canvas");
+            c_em.render_sprite_pose(&pack, state, &pose, DEFAULT_RIM_RGBA, None);
+            assert_ne!(
+                c_em.bgra_pixels(),
+                base_px.as_slice(),
+                "emote state '{state}' must render floating particles"
+            );
+        }
+    }
+
+    #[test]
+    fn hit_zone_distinguishes_head_body_and_transparent() {
+        let mut pm = Pixmap::new(100, 100).expect("pixmap");
+        pm.fill(Color::from_rgba8(0xAA, 0xAA, 0xAA, 0xFF));
+        let png = pm.encode_png().expect("encode png");
+        let pack = SpriteSheetPack::from_png_entries(
+            "zone".to_string(),
+            true,
+            &[("idle".to_string(), png)],
+        )
+        .expect("pack");
+
+        let mut canvas = PetCanvas::new(128, 128).expect("canvas");
+        canvas.render_sprite_pose(&pack, "idle", &RenderPose::default(), DEFAULT_RIM_RGBA, None);
+        assert_eq!(canvas.hit_zone(0, 0), HitZone::None);
+        let (min_y, max_y) = canvas.content_y_bounds.expect("content bounds");
+        let head_y = (min_y + (max_y - min_y) / 5) as i32;
+        let body_y = (min_y + ((max_y - min_y) * 4) / 5) as i32;
+        assert_eq!(canvas.hit_zone(64, head_y), HitZone::Head);
+        assert_eq!(canvas.hit_zone(64, body_y), HitZone::Body);
+    }
+
+    #[test]
+    fn transition_micro_squash_is_bounded_and_elastic() {
+        assert_eq!(transition_micro_squash(0.0), (1.0, 1.0));
+        assert_eq!(transition_micro_squash(1.0), (1.0, 1.0));
+        let (sx, sy) = transition_micro_squash(0.3);
+        assert!((sx - 1.0).abs() > 0.01 && (sx - 1.0).abs() <= 0.09);
+        assert!(((sx + sy) - 2.0).abs() < 1e-4);
+    }
 
     #[test]
     fn noctis_hitbox_includes_body_and_excludes_corner_and_rim() {

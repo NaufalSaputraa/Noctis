@@ -23,6 +23,7 @@ const CMD_RECALL: usize = 3;
 const CMD_EXIT: usize = 4;
 const CMD_TOGGLE_MUTE: usize = 5;
 const CMD_OPEN_SETTINGS: usize = 6;
+const CMD_TOGGLE_GHOST: usize = 7;
 const CMD_DOCK_AUTO: usize = 10;
 const CMD_DOCK_BASE: usize = 100;
 
@@ -30,6 +31,7 @@ const CMD_DOCK_BASE: usize = 100;
 pub enum TrayCommand {
     OpenSettings,
     ToggleVisible,
+    ToggleGhostMode,
     ToggleScreenSharePrivacy,
     ToggleMute,
     RecallPet,
@@ -122,6 +124,7 @@ fn load_app_icon() -> HICON {
 pub fn show_context_menu(
     hwnd: HWND,
     visible: bool,
+    ghost_mode: bool,
     exclude_from_capture: bool,
     muted: bool,
     active_dock_process: Option<&str>,
@@ -135,6 +138,11 @@ pub fn show_context_menu(
             w!("Show Pet (Ctrl+Shift+H)")
         };
         let privacy_flags = if exclude_from_capture {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+        let ghost_flags = if ghost_mode {
             MF_STRING | MF_CHECKED
         } else {
             MF_STRING | MF_UNCHECKED
@@ -153,6 +161,12 @@ pub fn show_context_menu(
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_VISIBLE, toggle_label);
+        let _ = AppendMenuW(
+            menu,
+            ghost_flags,
+            CMD_TOGGLE_GHOST,
+            w!("Ghost Mode (Click-Through)"),
+        );
         let _ = AppendMenuW(
             menu,
             privacy_flags,
@@ -229,6 +243,7 @@ pub fn show_context_menu(
         match id {
             CMD_OPEN_SETTINGS => Some(TrayCommand::OpenSettings),
             CMD_TOGGLE_VISIBLE => Some(TrayCommand::ToggleVisible),
+            CMD_TOGGLE_GHOST => Some(TrayCommand::ToggleGhostMode),
             CMD_TOGGLE_PRIVACY => Some(TrayCommand::ToggleScreenSharePrivacy),
             CMD_TOGGLE_MUTE => Some(TrayCommand::ToggleMute),
             CMD_RECALL => Some(TrayCommand::RecallPet),

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
-use tiny_skia::Pixmap;
+use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
 /// Pre-decoded sprite pack shared via `Arc` across one or more `PetEntity` instances.
 ///
@@ -185,4 +185,50 @@ fn decode_png_to_pixmap(bytes: &[u8]) -> Result<Pixmap, String> {
     }
 
     Ok(pixmap)
+}
+
+/// Decodes a pack preview PNG, downscales it cleanly to `target_px x target_px`,
+/// and returns a `data:image/png;base64,...` URI suitable for the Character Gallery.
+pub fn encode_preview_thumbnail_data_url(png_bytes: &[u8], target_px: u32) -> Option<String> {
+    let src = decode_png_to_pixmap(png_bytes).ok()?;
+    let target = target_px.clamp(24, 128);
+    let mut dst = Pixmap::new(target, target)?;
+    let sw = src.width() as f32;
+    let sh = src.height() as f32;
+    let scale = (target as f32) / sw.max(sh).max(1.0);
+    let tx = Transform::from_scale(scale, scale).post_translate(
+        (target as f32 - sw * scale) * 0.5,
+        (target as f32 - sh * scale) * 0.5,
+    );
+    let paint = PixmapPaint {
+        quality: FilterQuality::Bilinear,
+        ..PixmapPaint::default()
+    };
+    dst.draw_pixmap(0, 0, src.as_ref(), &paint, tx, None);
+    let out_png = dst.encode_png().ok()?;
+    Some(format!("data:image/png;base64,{}", base64_encode(&out_png)))
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }

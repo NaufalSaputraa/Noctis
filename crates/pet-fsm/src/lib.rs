@@ -164,7 +164,31 @@ pub struct FsmOutput {
     pub walk_cycle: f32,
 }
 
-const STEALTH_RECOVERY_SEC: f32 = 2.0;
+const STEALTH_RECOVERY_SEC: f32 = 0.6;
+
+/// Horizontal deadzone radius (in screen pixels) where Follow Cursor stops so it never blocks clicks.
+pub const FOLLOW_CURSOR_DEADZONE_PX: f32 = 72.0;
+
+/// Computes smooth horizontal velocity toward `cursor_x`, returning `0.0` inside `deadzone_px`.
+pub fn compute_follow_cursor_vx(
+    pet_cx: f32,
+    cursor_x: f32,
+    deadzone_px: f32,
+    speed: f32,
+) -> f32 {
+    let dx = cursor_x - pet_cx;
+    let abs_dx = dx.abs();
+    if abs_dx <= deadzone_px.max(0.0) {
+        return 0.0;
+    }
+    let ramp = ((abs_dx - deadzone_px) / 120.0).clamp(0.0, 1.0);
+    let mag = speed.max(0.0) * (0.35 + 0.65 * ramp);
+    if dx > 0.0 {
+        mag
+    } else {
+        -mag
+    }
+}
 const CINEMA_IDLE_THRESHOLD_SEC: f32 = 8.0;
 const NAP_IDLE_THRESHOLD_SEC: f32 = 300.0;
 const APPROACH_GHOST_SPEED: f32 = 650.0;
@@ -194,6 +218,8 @@ pub struct PetFsm {
     climb_remaining: f32,
     peek_remaining: f32,
     peek_right: bool,
+    music_stroll_remaining: f32,
+    music_groove_cooldown: f32,
     was_napping: bool,
     blink_countdown: f32,
     blink_closed_remaining: f32,
@@ -233,6 +259,8 @@ impl PetFsm {
             climb_remaining: 0.0,
             peek_remaining: 0.0,
             peek_right: true,
+            music_stroll_remaining: 0.0,
+            music_groove_cooldown: 6.0,
             was_napping: false,
             blink_countdown: 3.6,
             blink_closed_remaining: 0.0,
@@ -518,6 +546,22 @@ impl PetFsm {
             show_headphones = true;
             head_bob = input.audio_peak.clamp(0.0, 1.0);
             target_fps = 24;
+            if self.music_stroll_remaining > 0.0 {
+                self.music_stroll_remaining = (self.music_stroll_remaining - dt).max(0.0);
+                wander_vx = if self.facing_right { 34.0 } else { -34.0 };
+                target_fps = 30;
+                if self.music_stroll_remaining <= 0.0 {
+                    self.music_groove_cooldown = 7.0 + self.next_rand_unit() * 5.0;
+                }
+            } else if input.grounded {
+                self.music_groove_cooldown = (self.music_groove_cooldown - dt).max(0.0);
+                if self.music_groove_cooldown <= 0.0 {
+                    self.music_stroll_remaining = 3.0 + self.next_rand_unit() * 2.5;
+                    if self.next_rand_unit() < 0.45 {
+                        self.facing_right = !self.facing_right;
+                    }
+                }
+            }
         } else if self.greeting_remaining > 0.0 || input.onboarding_wave {
             if self.greeting_remaining > 0.0 {
                 self.greeting_remaining = (self.greeting_remaining - dt).max(0.0);
@@ -577,7 +621,7 @@ impl PetFsm {
                         };
                         self.walk_cycle += dt * 7.5;
                         expression = PetExpression::Normal;
-                        target_fps = 24;
+                        target_fps = 30;
                     }
                 }
                 PetState::Idle => {
@@ -600,7 +644,7 @@ impl PetFsm {
                             target_fps = 24;
                         } else if can_playful_autonomy
                             && (input.at_outer_left_wall || input.at_outer_right_wall)
-                            && roll < 0.14
+                            && roll < 0.22
                         {
                             self.climb_remaining = 3.5 + self.next_rand_unit() * 2.0;
                             self.facing_right = input.at_outer_right_wall;
@@ -610,7 +654,7 @@ impl PetFsm {
                             target_fps = 24;
                         } else if can_playful_autonomy
                             && (input.at_outer_left_wall || input.at_outer_right_wall)
-                            && roll < (0.14 + peek_chance)
+                            && roll < (0.22 + peek_chance + 0.10)
                         {
                             self.peek_remaining = 2.8 + self.next_rand_unit() * 1.7;
                             self.peek_right = input.at_outer_right_wall;
@@ -619,9 +663,23 @@ impl PetFsm {
                             peek_edge = Some(self.peek_right);
                             expression = PetExpression::Normal;
                             target_fps = 15;
+                        } else if can_playful_autonomy && self.stretch_cooldown <= 0.0 && roll < 0.12
+                        {
+                            self.stretch_remaining = 1.9;
+                            self.stretch_cooldown = 18.0;
+                            self.state = PetState::Stretch;
+                            expression = PetExpression::Happy;
+                            target_fps = 15;
                         } else {
                             self.state = PetState::Wander;
-                            self.facing_right = !self.facing_right;
+                            self.wander_duration = 3.0 + self.next_rand_unit() * 6.5;
+                            if input.at_outer_left_wall {
+                                self.facing_right = true;
+                            } else if input.at_outer_right_wall {
+                                self.facing_right = false;
+                            } else if self.next_rand_unit() < 0.45 {
+                                self.facing_right = !self.facing_right;
+                            }
                             wander_vx = if self.facing_right {
                                 wander_speed
                             } else {
@@ -629,7 +687,7 @@ impl PetFsm {
                             };
                             self.walk_cycle += dt * 7.5;
                             expression = PetExpression::Normal;
-                            target_fps = 24;
+                            target_fps = 30;
                         }
                     } else {
                         expression = PetExpression::Normal;
@@ -732,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn p0_stealth_freeze_hides_and_recovers_after_2_seconds() {
+    fn p0_stealth_freeze_hides_and_recovers_after_cooldown() {
         let mut fsm = PetFsm::default();
         let mut fs = base_input();
         fs.fullscreen_active = true;
@@ -741,9 +799,42 @@ mod tests {
         assert!(out.should_hide);
 
         let mut exit = base_input();
-        exit.dt = 1.0;
+        exit.dt = 0.35;
         assert!(fsm.tick(exit).should_hide);
         assert!(!fsm.tick(exit).should_hide);
+    }
+
+    #[test]
+    fn wander_roams_across_screen_with_varied_duration_and_direction() {
+        let mut fsm = PetFsm::with_seed(42);
+        let mut dirs = Vec::new();
+        let mut inp = base_input();
+        inp.dt = 0.5;
+        let mut prev_state = fsm.state();
+        for _ in 0..400 {
+            let out = fsm.tick(inp);
+            if out.state == PetState::Wander && prev_state != PetState::Wander {
+                dirs.push(out.facing_right);
+            }
+            prev_state = out.state;
+        }
+        assert!(dirs.len() >= 4, "expected multiple wander cycles");
+        let has_repeat_dir = dirs.windows(2).any(|w| w[0] == w[1]);
+        assert!(
+            has_repeat_dir,
+            "pet should occasionally keep strolling in the same direction instead of oscillating in place: {dirs:?}"
+        );
+    }
+
+    #[test]
+    fn follow_cursor_respects_72px_deadzone() {
+        assert_eq!(compute_follow_cursor_vx(500.0, 500.0, FOLLOW_CURSOR_DEADZONE_PX, 80.0), 0.0);
+        assert_eq!(compute_follow_cursor_vx(500.0, 572.0, FOLLOW_CURSOR_DEADZONE_PX, 80.0), 0.0);
+        assert_eq!(compute_follow_cursor_vx(500.0, 428.0, FOLLOW_CURSOR_DEADZONE_PX, 80.0), 0.0);
+        let right = compute_follow_cursor_vx(500.0, 620.0, FOLLOW_CURSOR_DEADZONE_PX, 80.0);
+        let left = compute_follow_cursor_vx(500.0, 300.0, FOLLOW_CURSOR_DEADZONE_PX, 80.0);
+        assert!(right > 0.0 && right <= 80.0);
+        assert!(left < 0.0 && left >= -80.0);
     }
 
     #[test]
@@ -811,5 +902,28 @@ mod tests {
             assert_ne!(st, PetState::WallClimb);
             assert_ne!(st, PetState::EdgePeek);
         }
+    }
+
+    #[test]
+    fn vibing_music_allows_periodic_chill_stroll() {
+        let mut fsm = PetFsm::default();
+        let mut saw_stroll_vx = false;
+        for _ in 0..60 {
+            let mut inp = base_input();
+            inp.dt = 0.2;
+            inp.media_playing = true;
+            inp.audio_peak = 0.35;
+            inp.grounded = true;
+            let out = fsm.tick(inp);
+            assert_eq!(out.state, PetState::VibingMusic);
+            if out.wander_vx.abs() > 1.0 {
+                saw_stroll_vx = true;
+                break;
+            }
+        }
+        assert!(
+            saw_stroll_vx,
+            "pet should periodically take a chill stroll while VibingMusic"
+        );
     }
 }

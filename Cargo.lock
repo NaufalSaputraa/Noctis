@@ -2498,7 +2498,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pet-ai"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "pet-core",
  "pet-win32",
@@ -2508,7 +2508,7 @@ dependencies = [
 
 [[package]]
 name = "pet-converter"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "image",
  "windows 0.58.0",
@@ -2517,7 +2517,7 @@ dependencies = [
 
 [[package]]
 name = "pet-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2526,7 +2526,7 @@ dependencies = [
 
 [[package]]
 name = "pet-daemon"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "pet-ai",
  "pet-converter",
@@ -2541,6 +2541,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "ureq",
  "windows 0.58.0",
  "winresource",
  "zip",
@@ -2548,14 +2549,14 @@ dependencies = [
 
 [[package]]
 name = "pet-fsm"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "pet-core",
 ]
 
 [[package]]
 name = "pet-ipc"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "pet-core",
  "serde",
@@ -2566,7 +2567,7 @@ dependencies = [
 
 [[package]]
 name = "pet-pack"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "pet-core",
  "png 0.17.16",
@@ -2583,14 +2584,14 @@ dependencies = [
 
 [[package]]
 name = "pet-physics"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "pet-core",
 ]
 
 [[package]]
 name = "pet-render"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "pet-core",
  "png 0.17.16",
@@ -2599,7 +2600,7 @@ dependencies = [
 
 [[package]]
 name = "pet-settings"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "pet-core",
  "pet-ipc",
@@ -2612,7 +2613,7 @@ dependencies = [
 
 [[package]]
 name = "pet-win32"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "fontdue",
  "pet-core",

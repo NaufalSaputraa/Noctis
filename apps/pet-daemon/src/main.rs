@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod logging;
+mod lyrics;
 mod smoke_test;
 
 use std::cell::RefCell;
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
+use crate::lyrics::{format_lyric_bubble, LyricDisplay, LyricsManager};
 use pet_ai::{spawn_ai_action, AiAction};
 use pet_converter::{
     load_mini_thumbnail, plan_folder_organization, save_ocr_text_sidecar, spawn_make_fit_job,
@@ -22,7 +24,9 @@ use pet_core::{
     physical_canvas_size, AppConfig, NoFlyZone, Personality, PetProfile, PocketItem, RuleEntry,
     DEFAULT_RIM_RGBA, SINGLE_INSTANCE_MUTEX,
 };
-use pet_fsm::{ActiveJobKind, FsmInput, PetFsm, PetState};
+use pet_fsm::{
+    compute_follow_cursor_vx, ActiveJobKind, FsmInput, PetFsm, PetState, FOLLOW_CURSOR_DEADZONE_PX,
+};
 use pet_ipc::{
     generate_webhook_token, DaemonTelemetry, DockCandidateInfo, InstalledPackInfo, IpcEnvelope,
     LocalWebhookServer, NamedPipeServer, RequestHandler, WebhookAction, PIPE_NAME,
@@ -34,19 +38,22 @@ use pet_pack::{
 };
 use pet_physics::{FloorSurface, PetPhysics, PhysicsConfig, WorldBounds};
 use pet_render::{
-    ActionAnim, HeldItemKind, HeldThumbnail, PetCanvas, RenderPose, SpriteSheetPack,
+    encode_preview_thumbnail_data_url, ActionAnim, HeldItemKind, HeldThumbnail, HitZone, PetCanvas,
+    RenderPose, SpriteSheetPack,
 };
 use pet_win32::{
     atomic_write_file, attach_parent_console, classify_foreground_app, decode_arc_action,
-    delete_secret, enable_per_monitor_v2_dpi, enumerate_dock_candidates, enumerate_monitors,
-    has_secret, is_fullscreen_app_active, is_portable_mode, is_reduced_motion_enabled,
-    is_run_at_startup_enabled, move_to_recycle_bin, query_power_status, read_clipboard_text,
-    read_secret, register_ai_hotkey, register_toggle_hide_hotkey, set_run_at_startup,
-    show_context_menu, store_secret, unregister_ai_hotkey, unregister_toggle_hide_hotkey, user_idle_seconds, window_dpi,
-    working_set_bytes, write_clipboard_text, ActiveWindowTracker, ArcAction, AudioMonitor,
-    DelayedRecycleQueue, DockCandidate, DockTracker, DropCategory, DropEvent,
-    DropTargetRegistration, FloatingPill, FoleySound, GlassArcMenu, MicroFoleyPlayer,
-    OleRuntimeGuard, OutOfContextWinEventHook, PetWindow, PillActionKind, SingleInstanceGuard,
+    decode_quick_action, delete_secret, enable_per_monitor_v2_dpi, enumerate_dock_candidates,
+    enumerate_monitors, has_secret, is_fullscreen_app_active, is_portable_mode,
+    is_reduced_motion_enabled, is_run_at_startup_enabled, move_to_recycle_bin, query_power_status,
+    read_clipboard_text, read_secret, register_ai_hotkey, register_toggle_hide_hotkey,
+    set_run_at_startup, show_context_menu, store_secret, unregister_ai_hotkey,
+    unregister_toggle_hide_hotkey, user_idle_seconds, window_dpi, working_set_bytes,
+    write_clipboard_text, ActiveWindowTracker, ArcAction, AudioMonitor, DelayedRecycleQueue,
+    DockCandidate, DockTracker, DropCategory, DropEvent, DropTargetRegistration, FloatingPill,
+    FoleySound, GlassArcMenu, GlassQuickMenu, MicroFoleyPlayer, OleRuntimeGuard,
+    OutOfContextWinEventHook, PetWindow, PillActionKind, QuickMenuAction, QuickMenuState,
+    SingleInstanceGuard, SpeechBubble,
     TrayCommand, TrayIcon, VirtualDesktopPolicy, CRED_TARGET_AI_KEY, CRED_TARGET_WEBHOOK_TOKEN,
     HOTKEY_AI_ACTION_ID, HOTKEY_TOGGLE_HIDE_ID, WM_TRAY_ICON,
 };
@@ -73,6 +80,7 @@ const WM_DROP_EVENT: u32 = WM_APP + 206;
 const WM_PILL_ACTION: u32 = WM_APP + 207;
 const WM_WEBHOOK_ACTION: u32 = WM_APP + 208;
 const WM_ASYNC_NOTICE: u32 = WM_APP + 209;
+const WM_QUICK_MENU_ACTION: u32 = WM_APP + 211;
 const WM_ARC_ACTION: u32 = WM_APP + 210;
 const MAX_ACTIVE_PETS: usize = 8;
 
@@ -119,6 +127,13 @@ struct PetEntity {
     dragging: bool,
     file_drop_hover: bool,
     drag_offset: (i32, i32),
+    drag_start_cursor: (i32, i32),
+    last_tap_at: Option<Instant>,
+    tap_wave_remaining: f32,
+    poke_shock_remaining: f32,
+    last_sprite_key: String,
+    prev_sprite_key: Option<String>,
+    transition_elapsed: f32,
     just_thrown: bool,
     last_state: PetState,
     last_pos_px: (i32, i32),
@@ -187,6 +202,13 @@ impl PetEntity {
             dragging: false,
             file_drop_hover: false,
             drag_offset: (0, 0),
+            drag_start_cursor: (0, 0),
+            last_tap_at: None,
+            tap_wave_remaining: 0.0,
+            poke_shock_remaining: 0.0,
+            last_sprite_key: "idle".to_string(),
+            prev_sprite_key: None,
+            transition_elapsed: 1.0,
             just_thrown: false,
             last_state: PetState::Idle,
             last_pos_px: (start_x, start_y),
@@ -267,6 +289,22 @@ struct DaemonState {
     recycle_queue: DelayedRecycleQueue,
     pill: Option<FloatingPill>,
     arc_menu: Option<GlassArcMenu>,
+    speech_bubble: Option<SpeechBubble>,
+    quick_menu: Option<GlassQuickMenu>,
+    audio_peak_ema: f32,
+    audio_bass_env: f32,
+    beat_cooldown: f32,
+    auto_placement_target: String,
+    auto_placement_pending: Option<(String, Instant)>,
+    manual_drag_pause_until: Option<Instant>,
+    any_was_dragging: bool,
+    lyrics: LyricsManager,
+    last_lyric_track_key: String,
+    last_lyric_text: String,
+    user_bubble_until: Option<Instant>,
+    last_bubble_at: Option<Instant>,
+    bubble_pet_idx: usize,
+    quick_menu_pet_idx: usize,
     pending_drop: Option<PendingDropContext>,
     pending_folder_plan: Option<FolderPlan>,
     last_organize_manifest: Option<FolderUndoManifest>,
@@ -456,6 +494,23 @@ impl DaemonState {
         self.set_timer_interval(16);
     }
 
+    fn apply_placement_mode(&mut self, mode: &str) {
+        let valid = match mode {
+            "auto"
+            | "bottom_floor"
+            | "top_right"
+            | "top_left"
+            | "bottom_right"
+            | "window_perch" => mode,
+            _ => "auto",
+        };
+        self.config.placement_mode = valid.to_string();
+        self.manual_drag_pause_until = None;
+        self.auto_placement_pending = None;
+        self.save_config();
+        self.recall_all();
+    }
+
     fn recall_all(&mut self) {
         let monitors = enumerate_monitors();
         self.bounds = WorldBounds::new(monitors);
@@ -466,9 +521,56 @@ impl DaemonState {
             .find(|m| m.is_primary)
             .or_else(|| self.bounds.monitors.first())
             .cloned();
+        let base_perch = self.window_tracker.last_edge().map(|e| FloorSurface {
+            left: e.left,
+            right: e.right,
+            top: e.top,
+            active: true,
+        });
+        let sample_size = self
+            .pets
+            .first()
+            .map(|p| p.canvas.width() as f32)
+            .unwrap_or(160.0);
+        let resolved_mode = if self.config.placement_mode == "auto" {
+            if let Some(ref m) = primary {
+                self.auto_placement_target = resolve_auto_placement_mode(
+                    m.height as f32,
+                    m.work_height as f32,
+                    m.work_y as f32,
+                    sample_size,
+                    base_perch,
+                )
+                .to_string();
+            }
+            self.auto_placement_target.as_str()
+        } else {
+            self.config.placement_mode.as_str()
+        };
+        let shelf = primary.as_ref().and_then(|m| {
+            compute_placement_shelf(
+                resolved_mode,
+                (
+                    m.work_x as f32,
+                    m.work_y as f32,
+                    m.work_width as f32,
+                    m.work_height as f32,
+                ),
+                sample_size,
+                self.pets.len(),
+                base_perch,
+            )
+        });
         for (idx, pet) in self.pets.iter_mut().enumerate() {
             let size = pet.canvas.width() as i32;
-            let (x, y) = if let Some(ref m) = primary {
+            let (x, y) = if let Some(sh) = shelf {
+                let spacing = ((size as f32) * 0.85).max(110.0) as i32;
+                let max_x = (sh.right as i32 - size).max(sh.left as i32);
+                let tx = (sh.right as i32 - size - 8 - (idx as i32) * spacing)
+                    .clamp(sh.left as i32, max_x);
+                let ty = sh.top as i32 - size;
+                (tx, ty)
+            } else if let Some(ref m) = primary {
                 let offset_x = (idx as i32) * 140;
                 let tx = (m.work_x + m.work_width - size - 24 - offset_x).max(m.work_x);
                 let ty = m.work_y + m.work_height - size;
@@ -804,20 +906,161 @@ impl DaemonState {
         }
     }
 
+    fn show_bubble(&mut self, pet_idx: usize, text: &str, duration_secs: f32, force: bool) {
+        if self.user_hidden || self.stealth_hidden {
+            return;
+        }
+        let cinema_ghost = self.pets.get(pet_idx).is_some_and(|p| p.last_state == PetState::CinemaGhost);
+        if !self.config.should_show_speech_bubble(cinema_ghost) {
+            return;
+        }
+        if !force
+            && self
+                .last_bubble_at
+                .is_some_and(|t| t.elapsed().as_secs_f32() < 2.2)
+        {
+            return;
+        }
+        let Some(pet) = self.pets.get(pet_idx) else {
+            return;
+        };
+        let cw = pet.canvas.width() as f32;
+        let ch = pet.canvas.height() as i32;
+        let ax = (pet.physics.x + cw * 0.5).round() as i32;
+        let ay = pet.physics.y.round() as i32;
+        if let Some(bubble) = self.speech_bubble.as_mut() {
+            bubble.show(ax, ay, ch, text, duration_secs);
+            self.last_bubble_at = Some(Instant::now());
+            self.user_bubble_until =
+                Some(Instant::now() + std::time::Duration::from_secs_f32(duration_secs.min(3.5)));
+            self.bubble_pet_idx = pet_idx;
+        }
+    }
+
+    fn show_lyric_bubble(&mut self, pet_idx: usize, text: &str, duration_secs: f32) {
+        if self.user_hidden || self.stealth_hidden {
+            return;
+        }
+        let cinema_ghost = self
+            .pets
+            .get(pet_idx)
+            .is_some_and(|p| p.last_state == PetState::CinemaGhost);
+        if !self.config.should_show_music_lyrics(cinema_ghost) {
+            return;
+        }
+        if self
+            .user_bubble_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return;
+        }
+        let Some(pet) = self.pets.get(pet_idx) else {
+            return;
+        };
+        let cw = pet.canvas.width() as f32;
+        let ch = pet.canvas.height() as i32;
+        let ax = (pet.physics.x + cw * 0.5).round() as i32;
+        let ay = pet.physics.y.round() as i32;
+        if let Some(bubble) = self.speech_bubble.as_mut() {
+            bubble.show(ax, ay, ch, text, duration_secs);
+            self.bubble_pet_idx = pet_idx;
+        }
+    }
+
+    fn hide_bubble(&self) {
+        if let Some(bubble) = self.speech_bubble.as_ref() {
+            bubble.hide();
+        }
+    }
+
+    fn next_pack_for_pet(&self, pet_idx: usize) -> Option<(String, String)> {
+        if self.installed_packs.is_empty() {
+            return None;
+        }
+        let current_id = self
+            .pets
+            .get(pet_idx)
+            .map(|p| p.profile.pack_id.as_str())
+            .unwrap_or("");
+        let pos = self
+            .installed_packs
+            .iter()
+            .position(|p| p.id == current_id)
+            .unwrap_or(0);
+        let next = &self.installed_packs[(pos + 1) % self.installed_packs.len()];
+        Some((next.id.clone(), next.name.clone()))
+    }
+
+    fn handle_quick_menu_action(&mut self, action: QuickMenuAction) {
+        match action {
+            QuickMenuAction::ToggleGhostMode => {
+                self.config.ghost_mode = !self.config.ghost_mode;
+                self.save_config();
+                let msg = if self.config.ghost_mode {
+                    "Ghost Mode aktif"
+                } else {
+                    "Ghost Mode nonaktif"
+                };
+                self.show_bubble(self.quick_menu_pet_idx, msg, 2.0, true);
+            }
+            QuickMenuAction::ToggleFollowCursor => {
+                self.config.follow_cursor = !self.config.follow_cursor;
+                self.save_config();
+                let msg = if self.config.follow_cursor {
+                    "Ikut kursor aktif~"
+                } else {
+                    "Jalan bebas lagi~"
+                };
+                self.show_bubble(self.quick_menu_pet_idx, msg, 2.0, true);
+            }
+            QuickMenuAction::TogglePomodoro => {
+                let cmd = if self.pomodoro_running { "pause" } else { "start" };
+                self.trigger_pomodoro(cmd);
+            }
+            QuickMenuAction::SwitchCharacter => {
+                let idx = self.quick_menu_pet_idx.min(self.pets.len().saturating_sub(1));
+                if let Some((next_id, next_name)) = self.next_pack_for_pet(idx) {
+                    if let Some(pet) = self.pets.get(idx) {
+                        let pid = pet.profile.id.clone();
+                        let _ = self.update_pet_profile(
+                            &pid,
+                            &serde_json::json!({ "pack_id": next_id, "name": next_name }),
+                        );
+                        self.celebrate_remaining = 1.2;
+                        self.show_bubble(idx, &format!("Halo, aku {next_name}!"), 2.2, true);
+                    }
+                }
+            }
+            QuickMenuAction::OpenStudio => self.open_settings_studio(),
+            QuickMenuAction::ToggleHide => self.toggle_visible(),
+        }
+        self.set_timer_interval(33);
+    }
+
     fn process_webhook_queue(&mut self) {
         while let Ok(action) = self.webhook_rx.try_recv() {
             match action {
-                WebhookAction::Celebrate => self.trigger_celebrate(),
+                WebhookAction::Celebrate => {
+                    self.trigger_celebrate();
+                    self.show_bubble(0, "Build passed! 🎉", 3.0, true);
+                }
                 WebhookAction::Alert => {
                     self.foley.play(FoleySound::ShockBlip);
+                    self.show_bubble(0, "Webhook Alert!", 3.0, true);
                     self.show_pill_near_primary(
                         "Webhook Alert diterima!".to_string(),
                         "OK",
                         PillActionKind::Dismiss,
                     );
                 }
-                WebhookAction::PomodoroStart => self.trigger_pomodoro("start"),
-                WebhookAction::PomodoroPause => self.trigger_pomodoro("pause"),
+                WebhookAction::PomodoroStart => {
+                    self.trigger_pomodoro("start");
+                    self.show_bubble(0, "Pomodoro dimulai!", 2.4, true);
+                }
+                WebhookAction::PomodoroPause => {
+                    self.trigger_pomodoro("pause");
+                    self.show_bubble(0, "Pomodoro jeda", 2.0, true);
+                }
                 WebhookAction::PomodoroReset => self.trigger_pomodoro("reset"),
                 WebhookAction::DropTest => self.drop_test(),
             }
@@ -1137,6 +1380,36 @@ impl DaemonState {
                 }
                 if let Some(vd) = env.payload.get("follow_virtual_desktop").and_then(|v| v.as_bool()) {
                     self.config.follow_virtual_desktop = vd;
+                    self.save_config();
+                }
+                if let Some(sb) = env.payload.get("show_speech_bubbles").and_then(|v| v.as_bool()) {
+                    self.config.show_speech_bubbles = sb;
+                    if !sb {
+                        self.hide_bubble();
+                    }
+                    self.save_config();
+                }
+                if let Some(ml) = env.payload.get("show_music_lyrics").and_then(|v| v.as_bool()) {
+                    self.config.show_music_lyrics = ml;
+                    if !ml {
+                        self.last_lyric_text.clear();
+                        self.last_lyric_track_key.clear();
+                    }
+                    self.save_config();
+                }
+                if let Some(gm) = env.payload.get("ghost_mode").and_then(|v| v.as_bool()) {
+                    self.config.ghost_mode = gm;
+                    self.save_config();
+                }
+                if let Some(fc) = env.payload.get("follow_cursor").and_then(|v| v.as_bool()) {
+                    self.config.follow_cursor = fc;
+                    self.save_config();
+                }
+                if let Some(pm) = env.payload.get("placement_mode").and_then(|v| v.as_str()) {
+                    self.apply_placement_mode(pm);
+                }
+                if let Some(cd) = env.payload.get("cursor_dodge").and_then(|v| v.as_bool()) {
+                    self.config.cursor_dodge = cd;
                     self.save_config();
                 }
                 if let Some(rs) = env.payload.get("run_at_startup").and_then(|v| v.as_bool()) {
@@ -1468,10 +1741,37 @@ impl DaemonState {
                 } else {
                     match load_petpack_or_fallback(src) {
                         PackLoadOutcome::Loaded(pack) => {
-                            self.config.active_pack_path = Some(path_str.to_string());
+                            let out_dir = logging::resolve_data_dir().join("packs");
+                            let _ = fs::create_dir_all(&out_dir);
+                            let raw_id = pack.manifest.pack.id.as_str();
+                            let safe_id: String = raw_id
+                                .chars()
+                                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                                .collect();
+                            let safe_id = if safe_id.is_empty() {
+                                "imported-pack".to_string()
+                            } else {
+                                safe_id
+                            };
+                            let out_file = out_dir.join(format!("{safe_id}.petpack"));
+                            let same_file = fs::canonicalize(src).ok().is_some()
+                                && fs::canonicalize(src).ok() == fs::canonicalize(&out_file).ok();
+                            if !same_file {
+                                if let Err(e) = fs::copy(src, &out_file) {
+                                    return IpcEnvelope::err(format!("failed to install pack: {e}"));
+                                }
+                            }
+                            self.config.active_pack_path =
+                                Some(out_file.to_string_lossy().into_owned());
                             self.save_config();
                             self.reload_packs();
-                            IpcEnvelope::ok("pack.imported", serde_json::json!({ "id": pack.manifest.pack.id, "path": path_str }))
+                            IpcEnvelope::ok(
+                                "pack.imported",
+                                serde_json::json!({
+                                    "id": pack.manifest.pack.id,
+                                    "path": out_file.to_string_lossy()
+                                }),
+                            )
                         }
                         PackLoadOutcome::FallbackDefault { reason } => IpcEnvelope::err(reason),
                     }
@@ -1672,6 +1972,74 @@ impl DaemonState {
             top: e.top,
             active: true,
         });
+        let primary_info = self
+            .bounds
+            .monitors
+            .iter()
+            .find(|m| m.is_primary)
+            .or_else(|| self.bounds.monitors.first());
+        let primary_work = primary_info.map(|m| {
+            (
+                m.work_x as f32,
+                m.work_y as f32,
+                m.work_width as f32,
+                m.work_height as f32,
+            )
+        });
+        let sample_canvas = self
+            .pets
+            .first()
+            .map(|p| p.canvas.width() as f32)
+            .unwrap_or(160.0);
+        let any_dragging_now = self.pets.iter().any(|p| p.dragging);
+        if self.any_was_dragging && !any_dragging_now {
+            self.manual_drag_pause_until = Some(now + std::time::Duration::from_secs(20));
+            self.auto_placement_pending = None;
+        }
+        self.any_was_dragging = any_dragging_now;
+
+        let effective_placement_mode: &str = if self.config.placement_mode == "auto" {
+            if self.manual_drag_pause_until.is_some_and(|u| now < u) {
+                "bottom_floor"
+            } else {
+                if let Some(m) = primary_info {
+                    let desired = resolve_auto_placement_mode(
+                        m.height as f32,
+                        m.work_height as f32,
+                        m.work_y as f32,
+                        sample_canvas,
+                        base_perch,
+                    );
+                    if desired != self.auto_placement_target {
+                        match self.auto_placement_pending {
+                            Some((ref pending_mode, since)) if pending_mode == desired => {
+                                if now.saturating_duration_since(since).as_secs_f32() >= 3.0 {
+                                    self.auto_placement_target = desired.to_string();
+                                    self.auto_placement_pending = None;
+                                }
+                            }
+                            _ => {
+                                self.auto_placement_pending = Some((desired.to_string(), now));
+                            }
+                        }
+                    } else {
+                        self.auto_placement_pending = None;
+                    }
+                }
+                self.auto_placement_target.as_str()
+            }
+        } else {
+            self.config.placement_mode.as_str()
+        };
+        let placement_shelf = primary_work.and_then(|pw| {
+            compute_placement_shelf(
+                effective_placement_mode,
+                pw,
+                sample_canvas,
+                self.pets.len(),
+                base_perch,
+            )
+        });
 
         // Pre-snapshot centers for multi-pet Greeting & Totem Stack detection.
         let pet_snapshots: Vec<(f32, f32, f32, bool)> = self
@@ -1683,6 +2051,21 @@ impl DaemonState {
         let mut fastest_interval_ms = 250_u32;
         let mut any_stealth_hide = false;
         let mut total_dist_delta = 0.0_f64;
+        let mut bubble_queue: Vec<(usize, &'static str, f32)> = Vec::new();
+        // Smooth WASAPI beat envelope follower (0.28s cooldown prevents 24Hz peak jitter).
+        let ema_alpha = (raw_dt * 1.8).clamp(0.02, 0.15);
+        self.audio_peak_ema += (audio.peak - self.audio_peak_ema) * ema_alpha;
+        self.beat_cooldown = (self.beat_cooldown - raw_dt).max(0.0);
+        self.audio_bass_env = (self.audio_bass_env - raw_dt * 3.2).max(0.0);
+        if self.beat_cooldown <= 0.0 && audio.peak > self.audio_peak_ema * 1.18 + 0.04 {
+            self.audio_bass_env = ((audio.peak - self.audio_peak_ema) * 3.0).clamp(0.35, 1.0);
+            self.beat_cooldown = 0.28;
+        }
+        let bass_pulse = self.audio_bass_env;
+        let any_cinema_ghost = self.pets.iter().any(|p| p.last_state == PetState::CinemaGhost);
+        let lyric_active_now = audio.smtc_playing
+            && !self.last_lyric_text.is_empty()
+            && self.config.should_show_music_lyrics(any_cinema_ghost);
 
         for idx in 0..self.pets.len() {
             let (my_x, my_y, canvas_size, _) = pet_snapshots[idx];
@@ -1733,8 +2116,23 @@ impl DaemonState {
             };
 
             let local_cursor = pet.window.cursor_local_pos();
-            let cursor_on_body = local_cursor.is_some_and(|(lx, ly)| pet.canvas.is_hit(lx, ly));
+            let cursor_zone = local_cursor
+                .map(|(lx, ly)| pet.canvas.hit_zone(lx, ly))
+                .unwrap_or(HitZone::None);
+            let cursor_on_body = cursor_zone != HitZone::None;
+            // Localized petting: only head strokes feed BeingPetted cleanly.
+            let petting_cursor_delta_x = if cursor_zone == HitZone::Head {
+                cursor_delta_x
+            } else {
+                0.0
+            };
+            let petting_cursor_delta_y = if cursor_zone == HitZone::Head {
+                cursor_delta_y
+            } else {
+                0.0
+            };
 
+            let effective_dock = placement_shelf.or(dock_floor);
             let step = if fullscreen_active && !suppress_stealth || self.stealth_hidden {
                 None
             } else {
@@ -1742,13 +2140,18 @@ impl DaemonState {
                     raw_dt,
                     canvas_size,
                     &self.bounds,
-                    dock_floor,
+                    effective_dock,
                     perch_floor,
                     pet.dragging,
                 ))
             };
 
             let clamped_dt = step.map(|s| s.clamped_dt).unwrap_or(raw_dt.clamp(0.0, 0.05));
+            let fsm_dt = if step.is_none() {
+                raw_dt.clamp(0.0, 1.5)
+            } else {
+                clamped_dt
+            };
             let grounded = step.map(|s| s.grounded).unwrap_or(pet.physics.grounded);
             let in_coyote = step.is_some_and(|s| s.in_coyote_shock);
             let landed_impact = step.map(|s| s.landed_impact).unwrap_or(0.0);
@@ -1761,10 +2164,11 @@ impl DaemonState {
                 my_cx,
                 my_cy,
             );
-            let allow_playful_autonomy = self.config.preset != "deep_focus" && !in_no_fly;
+            let allow_playful_autonomy =
+                self.config.preset != "deep_focus" && !in_no_fly && placement_shelf.is_none();
 
             let fsm_out = pet.fsm.tick(FsmInput {
-                dt: clamped_dt,
+                dt: fsm_dt,
                 grounded,
                 in_coyote_shock: in_coyote,
                 speed: pet.physics.speed(),
@@ -1773,13 +2177,13 @@ impl DaemonState {
                 cursor_on_body,
                 file_drop_hover: pet.file_drop_hover,
                 active_job: self.active_job,
-                cursor_delta_x,
-                cursor_delta_y,
+                cursor_delta_x: petting_cursor_delta_x,
+                cursor_delta_y: petting_cursor_delta_y,
                 perched_on_window: pet.physics.perched_on_window,
                 reduced_motion,
                 fullscreen_active,
                 media_playing: audio.smtc_playing || audio.peak > 0.05,
-                audio_peak: audio.peak,
+                audio_peak: self.audio_peak_ema,
                 foreground_is_video: app_kind.is_video,
                 foreground_is_reader: app_kind.is_reader,
                 user_idle_secs: idle_secs,
@@ -1811,9 +2215,18 @@ impl DaemonState {
             }
 
             if fsm_out.state != pet.last_state {
-                match fsm_out.state {
-                    PetState::CoyoteShock => self.foley.play(FoleySound::ShockBlip),
-                    PetState::BeingPetted => self.foley.play(FoleySound::Purr),
+                match (pet.last_state, fsm_out.state) {
+                    (_, PetState::CoyoteShock) => self.foley.play(FoleySound::ShockBlip),
+                    (_, PetState::BeingPetted) => {
+                        self.foley.play(FoleySound::Purr);
+                        bubble_queue.push((idx, "Hehe~ ♥", 2.0));
+                    }
+                    (PetState::Nap, PetState::Idle | PetState::Wander) => {
+                        bubble_queue.push((idx, "Hoamm~ bangun!", 2.4));
+                    }
+                    (_, PetState::Stretch) => {
+                        bubble_queue.push((idx, "Yuk peregangan~", 2.4));
+                    }
                     _ => {}
                 }
                 pet.last_state = fsm_out.state;
@@ -1824,21 +2237,74 @@ impl DaemonState {
                 }
             }
 
-            if !pet.dragging && grounded && fsm_out.wander_vx.abs() > 0.1 {
+            let follow_active = self.config.follow_cursor
+                && !self.config.ghost_mode
+                && self.config.preset != "deep_focus"
+                && !fullscreen_active
+                && !pet.dragging
+                && grounded
+                && matches!(
+                    fsm_out.state,
+                    PetState::Idle | PetState::Wander | PetState::VibingMusic
+                );
+
+            let desired_vx = if follow_active {
+                cursor_screen.and_then(|(cx, _)| {
+                    let fvx = compute_follow_cursor_vx(my_cx, cx as f32, FOLLOW_CURSOR_DEADZONE_PX, 78.0);
+                    (fvx.abs() > 0.1).then_some(fvx)
+                })
+            } else {
+                None
+            };
+
+            if let Some(fvx) = desired_vx {
+                let next_cx = pet.physics.x + fvx * clamped_dt + canvas_size * 0.5;
+                let next_cy = pet.physics.y + canvas_size * 0.5;
+                if !is_inside_no_fly_zone(
+                    &self.config.no_fly_zones,
+                    &self.bounds.monitors,
+                    next_cx,
+                    next_cy,
+                ) {
+                    let accel = (clamped_dt * 6.0).min(1.0);
+                    pet.physics.vx += (fvx - pet.physics.vx) * accel;
+                }
+            } else if !pet.dragging && grounded && fsm_out.wander_vx.abs() > 0.1 {
                 let next_cx = pet.physics.x + fsm_out.wander_vx * clamped_dt + canvas_size * 0.5;
                 let next_cy = pet.physics.y + canvas_size * 0.5;
-                if is_inside_no_fly_zone(&self.config.no_fly_zones, &self.bounds.monitors, next_cx, next_cy) {
+                let target_vx = if is_inside_no_fly_zone(
+                    &self.config.no_fly_zones,
+                    &self.bounds.monitors,
+                    next_cx,
+                    next_cy,
+                ) {
                     pet.fsm.set_facing_right(fsm_out.wander_vx < 0.0);
-                    pet.physics.vx = -fsm_out.wander_vx;
+                    -fsm_out.wander_vx
                 } else {
-                    pet.physics.vx = fsm_out.wander_vx;
-                }
+                    fsm_out.wander_vx
+                };
+                // Smooth ease-in / ease-out acceleration so starts & stops feel organic.
+                let accel = (clamped_dt * 6.0).min(1.0);
+                pet.physics.vx += (target_vx - pet.physics.vx) * accel;
             }
+
+            pet.tap_wave_remaining = (pet.tap_wave_remaining - clamped_dt).max(0.0);
+            pet.poke_shock_remaining = (pet.poke_shock_remaining - clamped_dt).max(0.0);
 
             if pet.physics.vx < -10.0 {
                 pet.fsm.set_facing_right(false);
             } else if pet.physics.vx > 10.0 {
                 pet.fsm.set_facing_right(true);
+            } else if fsm_out.state == PetState::Idle && !pet.dragging {
+                // Gentle cursor look-at when idle and cursor is nearby.
+                if let Some((cx, cy)) = cursor_screen {
+                    let dx = cx as f32 - my_cx;
+                    let dy = cy as f32 - my_cy;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dx.abs() > 18.0 && dist < 240.0 {
+                        pet.fsm.set_facing_right(dx > 0.0);
+                    }
+                }
             }
 
             let (min_x, _, max_x, _) = self.bounds.union_rect();
@@ -1846,6 +2312,65 @@ impl DaemonState {
                 pet.fsm.set_facing_right(true);
             } else if pet.physics.x >= max_x - canvas_size - 2.0 {
                 pet.fsm.set_facing_right(false);
+            }
+
+            // Multi-pet personal space (keep siblings side-by-side instead of overlapping).
+            if !pet.dragging && grounded && !follow_active && pet_snapshots.len() > 1 {
+                let min_sep = canvas_size * 0.72;
+                let sep_vx = compute_personal_space_vx(my_cx, my_cy, idx, &pet_snapshots, min_sep);
+                if sep_vx.abs() > 0.1 {
+                    let accel = (clamped_dt * 5.0).min(1.0);
+                    pet.physics.vx += (sep_vx - pet.physics.vx) * accel;
+                }
+            }
+
+            // Smart Cursor Dodge: gently sidestep when cursor rushes toward pet.
+            if self.config.cursor_dodge
+                && !self.config.follow_cursor
+                && !self.config.ghost_mode
+                && !pet.dragging
+                && grounded
+                && !left_btn_down
+            {
+                if let Some((cx, cy)) = cursor_screen {
+                    let dodge_vx = compute_cursor_dodge_vx(
+                        my_cx,
+                        my_cy,
+                        cx as f32,
+                        cy as f32,
+                        cursor_approach_speed,
+                    );
+                    if dodge_vx.abs() > 0.1 {
+                        pet.physics.vx = dodge_vx;
+                        pet.fsm.set_facing_right(dodge_vx > 0.0);
+                    }
+                }
+            }
+
+            // Keep pets neatly seated on their active corner/window-perch shelf.
+            if let Some(sh) = placement_shelf {
+                if !pet.dragging {
+                    let shelf_max_x = (sh.right - canvas_size).max(sh.left);
+                    if pet.physics.x < sh.left {
+                        pet.physics.x = sh.left;
+                        if pet.physics.vx < 0.0 {
+                            pet.physics.vx = pet.physics.vx.abs() * 0.4;
+                        }
+                        pet.fsm.set_facing_right(true);
+                    } else if pet.physics.x > shelf_max_x {
+                        pet.physics.x = shelf_max_x;
+                        if pet.physics.vx > 0.0 {
+                            pet.physics.vx = -pet.physics.vx.abs() * 0.4;
+                        }
+                        pet.fsm.set_facing_right(false);
+                    }
+                    let target_y = sh.top - canvas_size;
+                    if (pet.physics.y - target_y).abs() > canvas_size * 0.65 && pet.physics.vy.abs() < 40.0 {
+                        pet.physics.y = target_y;
+                        pet.physics.vy = 0.0;
+                        pet.physics.grounded = true;
+                    }
+                }
             }
 
             total_dist_delta += f64::from((pet.physics.x - prev_x).abs());
@@ -1895,11 +2420,25 @@ impl DaemonState {
             }
 
             pet.phase += clamped_dt * 1.4;
-            if fsm_out.state == PetState::Wander || fsm_out.state == PetState::WallClimb {
+            let was_walking = pet.last_sprite_key.starts_with("walk_");
+            let walk_speed_active = if was_walking {
+                pet.physics.vx.abs() > 8.0
+            } else {
+                pet.physics.vx.abs() > 18.0
+            };
+            let is_moving_walk = fsm_out.state == PetState::Wander
+                || (matches!(fsm_out.state, PetState::Idle | PetState::VibingMusic)
+                    && walk_speed_active);
+            if is_moving_walk || fsm_out.state == PetState::WallClimb {
                 pet.walk_anim_secs += clamped_dt;
             }
-            let walk_frame_idx = ((pet.walk_anim_secs / 0.15) as u32) % 4;
+            let walk_frame_idx = ((pet.walk_anim_secs / 0.12) as u32) % 4;
             let climb_frame_two = ((pet.walk_anim_secs / 0.22) as u32) % 2 == 1;
+            let synced_walk_cycle = if is_moving_walk {
+                pet.walk_anim_secs * (std::f32::consts::PI / 0.24)
+            } else {
+                0.0
+            };
             let drag_swing_dir = if fsm_out.state == PetState::Dragged {
                 pet.physics.drag_swing_dir()
             } else {
@@ -1932,7 +2471,7 @@ impl DaemonState {
                 tail_spring: pet.physics.tail_spring.pos,
                 expression: fsm_out.expression,
                 show_exclamation: fsm_out.show_exclamation,
-                show_headphones: fsm_out.show_headphones || pet.profile.headphones,
+                show_headphones: fsm_out.show_headphones,
                 show_glasses: pet.profile.glasses || action_anim == ActionAnim::ScanningOcr,
                 show_greeting: fsm_out.show_greeting || self.celebrate_remaining > 0.0,
                 show_drop_glow: pet.file_drop_hover,
@@ -1944,15 +2483,18 @@ impl DaemonState {
                 action_phase: self.action_phase,
                 held_item: self.held_item,
                 head_bob: fsm_out.head_bob,
-                walk_cycle: fsm_out.walk_cycle,
+                walk_cycle: synced_walk_cycle,
                 drag_tilt,
+                bass_pulse,
+                transition_t: 1.0,
+                is_singing: lyric_active_now,
                 accent_rgba,
             };
 
             let w = pet.canvas.width();
             let h = pet.canvas.height();
             if let Some(sp) = Self::resolve_sprite_pack(&self.pack_cache, &pet.profile.pack_id) {
-                let state_key = map_state_to_sprite_key(
+                let base_key = map_state_to_sprite_key(
                     fsm_out.state,
                     self.active_job,
                     self.held_item.is_some(),
@@ -1964,10 +2506,46 @@ impl DaemonState {
                     walk_frame_idx,
                     climb_frame_two,
                 );
-                pet.canvas.render_sprite_pose(
+                let state_key = if pet.poke_shock_remaining > 0.0 && !pet.dragging {
+                    "coyote_shock"
+                } else if pet.tap_wave_remaining > 0.0
+                    && matches!(fsm_out.state, PetState::Idle | PetState::Wander)
+                    && !pet.dragging
+                {
+                    "wave"
+                } else if is_moving_walk {
+                    match walk_frame_idx % 4 {
+                        0 => "walk_1",
+                        1 => "walk_2",
+                        2 => "walk_3",
+                        _ => "walk_4",
+                    }
+                } else {
+                    base_key
+                };
+
+                let fx_enabled = !reduced_motion && !power.battery_saver;
+                if state_key != pet.last_sprite_key {
+                    let family_changed = pose_family(state_key) != pose_family(&pet.last_sprite_key);
+                    pet.prev_sprite_key = Some(pet.last_sprite_key.clone());
+                    pet.last_sprite_key = state_key.to_string();
+                    if family_changed {
+                        pet.transition_elapsed = if fx_enabled { 0.0 } else { 0.12 };
+                    }
+                } else {
+                    pet.transition_elapsed = (pet.transition_elapsed + clamped_dt).min(0.12);
+                }
+                let mut draw_pose = pose;
+                draw_pose.transition_t = if fx_enabled {
+                    (pet.transition_elapsed / 0.12).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                pet.canvas.render_sprite_pose_with_transition(
                     &sp,
                     state_key,
-                    &pose,
+                    pet.prev_sprite_key.as_deref(),
+                    &draw_pose,
                     DEFAULT_RIM_RGBA,
                     self.held_thumb.as_ref(),
                 );
@@ -1983,26 +2561,102 @@ impl DaemonState {
             } else {
                 None
             };
-            let master_alpha = (fsm_out.opacity * 255.0).round().clamp(51.0, 255.0) as u8;
+            let mut master_alpha = (fsm_out.opacity * 255.0).round().clamp(51.0, 255.0) as u8;
+            if self.config.ghost_mode {
+                master_alpha = master_alpha.min(115);
+            }
             let _ = pet
                 .window
                 .present_with_alpha(pet.canvas.bgra_pixels(), w, h, pos_arg, master_alpha);
 
-            if pet.dragging || pet.file_drop_hover || (left_btn_down && cursor_on_body) {
+            if self.config.ghost_mode {
+                pet.window.set_click_through(true);
+            } else if pet.dragging || pet.file_drop_hover || (left_btn_down && cursor_on_body) {
                 pet.window.set_click_through(false);
             } else {
                 pet.window
                     .set_click_through(fsm_out.force_click_through || !cursor_on_body);
             }
 
+            if pet.transition_elapsed < 0.12 || (follow_active && pet.physics.vx.abs() > 12.0) {
+                fastest_interval_ms = fastest_interval_ms.min(33);
+            }
             fastest_interval_ms = fastest_interval_ms.min(fsm_out.timer_interval_ms);
         }
 
         self.last_cursor = cursor_screen;
 
+        for (b_idx, text, dur) in bubble_queue {
+            self.show_bubble(b_idx, text, dur, false);
+        }
+        if audio.smtc_playing
+            && self.config.should_show_music_lyrics(any_cinema_ghost)
+            && !self.stealth_hidden
+            && !self.user_hidden
+        {
+            if let Some(ref track) = audio.track {
+                let track_key = format!(
+                    "{}::{}",
+                    track.artist.trim().to_ascii_lowercase(),
+                    track.title.trim().to_ascii_lowercase()
+                );
+                if track_key != self.last_lyric_track_key {
+                    self.last_lyric_track_key = track_key;
+                    self.last_lyric_text.clear();
+                }
+                let pos = track.estimated_position_secs(Instant::now());
+                match self.lyrics.poll_and_lookup(track, pos) {
+                    LyricDisplay::SyncedLine(line) => {
+                        if line != self.last_lyric_text
+                            && !self
+                                .user_bubble_until
+                                .is_some_and(|until| Instant::now() < until)
+                        {
+                            self.last_lyric_text = line.clone();
+                            let formatted = format_lyric_bubble(&line);
+                            self.show_lyric_bubble(0, &formatted, 6.0);
+                            if let Some(pet0) = self.pets.get_mut(0) {
+                                pet0.physics.squash_y.vel += 1.4;
+                            }
+                        }
+                    }
+                    LyricDisplay::TrackBanner(banner) => {
+                        let marker = format!("__banner__:{banner}");
+                        if self.last_lyric_text != marker {
+                            self.last_lyric_text = marker;
+                            let formatted = format_lyric_bubble(&banner);
+                            self.show_lyric_bubble(0, &formatted, 4.5);
+                        }
+                    }
+                    LyricDisplay::None => {}
+                }
+            }
+        } else if !audio.smtc_playing {
+            self.last_lyric_text.clear();
+            self.last_lyric_track_key.clear();
+        }
+        if let Some(pet) = self.pets.get(self.bubble_pet_idx) {
+            if !self.config.should_show_speech_bubble(pet.last_state == PetState::CinemaGhost)
+                || self.stealth_hidden
+                || self.user_hidden
+            {
+                self.hide_bubble();
+            } else if let Some(bubble) = self.speech_bubble.as_mut() {
+                let cw = pet.canvas.width() as f32;
+                let ch = pet.canvas.height() as i32;
+                let ax = (pet.physics.x + cw * 0.5).round() as i32;
+                let ay = pet.physics.y.round() as i32;
+                bubble.tick(ax, ay, ch, raw_dt.clamp(0.0, 0.25));
+                if bubble.is_visible() {
+                    fastest_interval_ms = fastest_interval_ms.min(33);
+                }
+            }
+        }
+
         if any_stealth_hide {
             if !self.stealth_hidden {
                 self.stealth_hidden = true;
+                self.hide_bubble();
                 for pet in &mut self.pets {
                     pet.window.set_visible(false);
                 }
@@ -2012,9 +2666,21 @@ impl DaemonState {
             self.stealth_hidden = false;
             if !self.user_hidden {
                 for pet in &mut self.pets {
+                    let w = pet.canvas.width();
+                    let h = pet.canvas.height();
+                    let (px, py) = (pet.physics.x.round() as i32, pet.physics.y.round() as i32);
+                    pet.last_pos_px = (px, py);
                     pet.window.set_visible(true);
+                    let _ = pet.window.present_with_alpha(
+                        pet.canvas.bgra_pixels(),
+                        w,
+                        h,
+                        Some((px, py)),
+                        255,
+                    );
                 }
             }
+            fastest_interval_ms = fastest_interval_ms.min(33);
             tracing::info!("P0 STEALTH_FREEZE exited");
         }
 
@@ -2164,14 +2830,18 @@ unsafe extern "system" fn pet_wnd_proc(
     }
 
     let mut handled = false;
+    let mut tap_bubble: Option<(usize, &'static str, f32)> = None;
     DAEMON_STATE.with(|slot| {
         if let Ok(mut guard) = slot.try_borrow_mut() {
             if let Some(state) = guard.as_mut() {
-                if let Some(pet) = state.pets.iter_mut().find(|p| p.window.hwnd() == hwnd) {
+                let pet_idx_opt = state.pets.iter().position(|p| p.window.hwnd() == hwnd);
+                if let Some(pet_idx) = pet_idx_opt {
+                    let pet = &mut state.pets[pet_idx];
                     match msg {
                         WM_LBUTTONDOWN => {
                             if let Some((cx, cy)) = cursor_screen_pos() {
                                 pet.dragging = true;
+                                pet.drag_start_cursor = (cx, cy);
                                 pet.drag_offset = (
                                     cx - pet.physics.x.round() as i32,
                                     cy - pet.physics.y.round() as i32,
@@ -2180,6 +2850,34 @@ unsafe extern "system" fn pet_wnd_proc(
                                 pet.window.set_click_through(false);
                                 state.set_timer_interval(16);
                                 let _ = SetCapture(hwnd);
+                            }
+                            handled = true;
+                        }
+                        WM_RBUTTONUP => {
+                            if let Some((cx, cy)) = cursor_screen_pos() {
+                                state.quick_menu_pet_idx = pet_idx;
+                                let next_pack_name = state
+                                    .next_pack_for_pet(pet_idx)
+                                    .map(|(_, n)| n)
+                                    .unwrap_or_default();
+                                let qstate = QuickMenuState {
+                                    ghost_mode: state.config.ghost_mode,
+                                    follow_cursor: state.config.follow_cursor,
+                                    pomodoro_running: state.pomodoro_running,
+                                    next_pack_name,
+                                };
+                                if let Some(qm) = state.quick_menu.as_mut() {
+                                    qm.show(cx, cy, qstate);
+                                } else {
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            state.host_hwnd,
+                                            WM_TRAY_ICON,
+                                            WPARAM(0),
+                                            LPARAM(WM_RBUTTONUP as isize),
+                                        );
+                                    }
+                                }
                             }
                             handled = true;
                         }
@@ -2201,6 +2899,12 @@ unsafe extern "system" fn pet_wnd_proc(
                         WM_LBUTTONUP | WM_CAPTURECHANGED if pet.dragging => {
                             pet.dragging = false;
                             let _ = ReleaseCapture();
+                            let is_tap = msg == WM_LBUTTONUP
+                                && cursor_screen_pos().is_some_and(|(cx, cy)| {
+                                    (cx - pet.drag_start_cursor.0).abs()
+                                        + (cy - pet.drag_start_cursor.1).abs()
+                                        <= 6
+                                });
                             let snap_floor = state.window_tracker.last_edge().map(|e| FloorSurface {
                                 left: e.left,
                                 right: e.right,
@@ -2210,7 +2914,48 @@ unsafe extern "system" fn pet_wnd_proc(
                             let (vx, vy) = pet
                                 .physics
                                 .release_drag(snap_floor, pet.canvas.width() as f32);
-                            pet.just_thrown = (vx * vx + vy * vy).sqrt() > 260.0;
+                            if is_tap {
+                                let zone = pet
+                                    .window
+                                    .cursor_local_pos()
+                                    .map(|(lx, ly)| pet.canvas.hit_zone(lx, ly))
+                                    .unwrap_or(HitZone::Head);
+                                let now = Instant::now();
+                                let is_double = pet
+                                    .last_tap_at
+                                    .is_some_and(|prev| now.duration_since(prev).as_millis() <= 380);
+                                if is_double {
+                                    pet.last_tap_at = None;
+                                    pet.tap_wave_remaining = 0.0;
+                                    pet.poke_shock_remaining = 0.0;
+                                    pet.physics.vy = -240.0;
+                                    pet.physics.grounded = false;
+                                    state.celebrate_remaining = 2.0;
+                                    state.foley.play(FoleySound::Purr);
+                                    tap_bubble = Some((pet_idx, "Yeay~! ✦", 2.2));
+                                } else if zone == HitZone::Body {
+                                    pet.last_tap_at = Some(now);
+                                    pet.tap_wave_remaining = 0.0;
+                                    pet.poke_shock_remaining = 0.65;
+                                    pet.physics.vy = -195.0;
+                                    pet.physics.grounded = false;
+                                    pet.physics.squash_x.vel += 2.2;
+                                    pet.physics.squash_y.vel -= 2.2;
+                                    state.foley.play(FoleySound::ShockBlip);
+                                    tap_bubble = Some((pet_idx, "Eh?! Geli~", 2.0));
+                                } else {
+                                    pet.last_tap_at = Some(now);
+                                    pet.tap_wave_remaining = 1.2;
+                                    pet.poke_shock_remaining = 0.0;
+                                    pet.physics.vy = -155.0;
+                                    pet.physics.grounded = false;
+                                    tap_bubble = Some((pet_idx, "Hai~! ✨", 2.2));
+                                }
+                                pet.just_thrown = false;
+                                state.set_timer_interval(16);
+                            } else {
+                                pet.just_thrown = (vx * vx + vy * vy).sqrt() > 260.0;
+                            }
                             handled = true;
                         }
                         WM_DPICHANGED => {
@@ -2225,6 +2970,9 @@ unsafe extern "system" fn pet_wnd_proc(
                         }
                         _ => {}
                     }
+                }
+                if let Some((idx, text, dur)) = tap_bubble {
+                    state.show_bubble(idx, text, dur, true);
                 }
             }
         }
@@ -2254,6 +3002,7 @@ unsafe extern "system" fn host_wnd_proc(
 
     struct TrayMenuCtx {
         visible: bool,
+        ghost_mode: bool,
         exclude_from_capture: bool,
         muted: bool,
         active_dock: Option<String>,
@@ -2299,6 +3048,12 @@ unsafe extern "system" fn host_wnd_proc(
                             state.handle_arc_action(act);
                             handled = true;
                         }
+                        WM_QUICK_MENU_ACTION => {
+                            if let Some(act) = decode_quick_action(wparam.0) {
+                                state.handle_quick_menu_action(act);
+                            }
+                            handled = true;
+                        }
                         WM_DROP_EVENT => {
                             while let Ok(ev) = state.drop_rx.try_recv() {
                                 match ev {
@@ -2322,6 +3077,80 @@ unsafe extern "system" fn host_wnd_proc(
                                     } => {
                                         if let Some(pet) = state.pets.iter_mut().find(|p| p.window.hwnd().0 as isize == dh) {
                                             pet.file_drop_hover = false;
+                                        }
+                                        // Direct .petpack drop onto pet window: validate via 6-layer sandbox & apply.
+                                        if files.len() == 1
+                                            && files[0]
+                                                .extension()
+                                                .and_then(|e| e.to_str())
+                                                .is_some_and(|s| s.eq_ignore_ascii_case("petpack"))
+                                        {
+                                            let src = &files[0];
+                                            if let PackLoadOutcome::Loaded(pack) =
+                                                load_petpack_or_fallback(src)
+                                            {
+                                                let out_dir = logging::resolve_data_dir().join("packs");
+                                                let _ = fs::create_dir_all(&out_dir);
+                                                let safe_id: String = pack
+                                                    .manifest
+                                                    .pack
+                                                    .id
+                                                    .chars()
+                                                    .filter(|c| {
+                                                        c.is_ascii_alphanumeric()
+                                                            || *c == '-'
+                                                            || *c == '_'
+                                                    })
+                                                    .collect();
+                                                let safe_id = if safe_id.is_empty() {
+                                                    "imported-pack".to_string()
+                                                } else {
+                                                    safe_id
+                                                };
+                                                let out_file =
+                                                    out_dir.join(format!("{safe_id}.petpack"));
+                                                let same_file = fs::canonicalize(src).ok().is_some()
+                                                    && fs::canonicalize(src).ok()
+                                                        == fs::canonicalize(&out_file).ok();
+                                                let copy_ok = same_file
+                                                    || fs::copy(src, &out_file).is_ok();
+                                                if copy_ok {
+                                                    let pack_id = pack.manifest.pack.id.clone();
+                                                    let pack_name = pack.manifest.pack.name.clone();
+                                                    state.config.active_pack_path = Some(
+                                                        out_file.to_string_lossy().into_owned(),
+                                                    );
+                                                    state.reload_packs();
+                                                    let target_idx = state
+                                                        .pets
+                                                        .iter()
+                                                        .position(|p| {
+                                                            p.window.hwnd().0 as isize == dh
+                                                        })
+                                                        .or_else(|| {
+                                                            (!state.pets.is_empty()).then_some(0)
+                                                        });
+                                                    if let Some(idx) = target_idx {
+                                                        let pet = &mut state.pets[idx];
+                                                        let pid = pet.profile.id.clone();
+                                                        pet.profile.pack_id = pack_id.clone();
+                                                        pet.profile.name = pack_name.clone();
+                                                        if let Some(cfg_pet) = state
+                                                            .config
+                                                            .pets
+                                                            .iter_mut()
+                                                            .find(|p| p.id == pid)
+                                                        {
+                                                            cfg_pet.pack_id = pack_id;
+                                                            cfg_pet.name = pack_name;
+                                                        }
+                                                    }
+                                                    state.celebrate_remaining = 1.6;
+                                                    state.save_config();
+                                                    state.set_timer_interval(33);
+                                                    continue;
+                                                }
+                                            }
                                         }
                                         let category = DropCategory::classify(&files);
                                         state.held_item = Some(match category {
@@ -2455,6 +3284,7 @@ unsafe extern "system" fn host_wnd_proc(
                                 let candidates = enumerate_dock_candidates(hwnd);
                                 menu_ctx = Some(TrayMenuCtx {
                                     visible: !state.user_hidden,
+                                    ghost_mode: state.config.ghost_mode,
                                     exclude_from_capture: state.config.exclude_from_capture,
                                     muted: state.foley.is_muted(),
                                     active_dock: state
@@ -2480,6 +3310,7 @@ unsafe extern "system" fn host_wnd_proc(
         if let Some(cmd) = show_context_menu(
             hwnd,
             ctx.visible,
+            ctx.ghost_mode,
             ctx.exclude_from_capture,
             ctx.muted,
             ctx.active_dock.as_deref(),
@@ -2491,6 +3322,11 @@ unsafe extern "system" fn host_wnd_proc(
                         match cmd {
                             TrayCommand::OpenSettings => state.open_settings_studio(),
                             TrayCommand::ToggleVisible => state.toggle_visible(),
+                            TrayCommand::ToggleGhostMode => {
+                                state.config.ghost_mode = !state.config.ghost_mode;
+                                state.save_config();
+                                state.set_timer_interval(33);
+                            }
                             TrayCommand::ToggleScreenSharePrivacy => {
                                 state.set_screen_share_privacy(!state.config.exclude_from_capture)
                             }
@@ -2532,7 +3368,7 @@ fn main() {
 
     let data_dir = logging::resolve_data_dir();
     let _log_guard = logging::init(&data_dir).ok();
-    tracing::info!("Starting pet-daemon v1.1.0 (Noctis)");
+    tracing::info!("Starting pet-daemon v1.2.0 (Noctis)");
 
     let msg_activate_instance =
         unsafe { RegisterWindowMessageW(w!("PetCompanion_ActivateInstance")) };
@@ -2740,6 +3576,22 @@ fn main() {
             recycle_queue: DelayedRecycleQueue::new(),
             pill,
             arc_menu,
+            speech_bubble: SpeechBubble::new().ok(),
+            quick_menu: GlassQuickMenu::new(host_hwnd, WM_QUICK_MENU_ACTION).ok(),
+            audio_peak_ema: 0.0,
+            audio_bass_env: 0.0,
+            beat_cooldown: 0.0,
+            auto_placement_target: "top_right".to_string(),
+            auto_placement_pending: None,
+            manual_drag_pause_until: None,
+            any_was_dragging: false,
+            lyrics: LyricsManager::default(),
+            last_lyric_track_key: String::new(),
+            last_lyric_text: String::new(),
+            user_bubble_until: None,
+            last_bubble_at: None,
+            bubble_pet_idx: 0,
+            quick_menu_pet_idx: 0,
             pending_drop: None,
             pending_folder_plan: None,
             last_organize_manifest: None,
@@ -2842,6 +3694,11 @@ fn discover_pack_catalog(
                         continue;
                     }
                     if pack.manifest.pack.render_mode == RenderMode::SpriteSheet {
+                        let preview_data_url = pack
+                            .assets
+                            .get("preview.png")
+                            .or_else(|| pack.assets.get("sprites/idle.png"))
+                            .and_then(|bytes| encode_preview_thumbnail_data_url(bytes, 64));
                         tracing::info!("Indexed sprite pack '{}' (lazy) from {:?}", id, path);
                         paths_map.insert(id.clone(), path);
                         list.push(InstalledPackInfo {
@@ -2851,6 +3708,7 @@ fn discover_pack_catalog(
                             description: pack.manifest.pack.description.clone(),
                             accent_hex: pack.manifest.canvas.rim_outline_color.clone(),
                             is_builtin,
+                            preview_data_url,
                         });
                     }
                 }
@@ -2914,13 +3772,22 @@ fn decode_loaded_sprite_pack(pack: &LoadedPetPack) -> Result<SpriteSheetPack, St
     )
 }
 
+fn pose_family(state_key: &str) -> &str {
+    match state_key {
+        "walk_1" | "walk_2" | "walk_3" | "walk_4" => "walk",
+        "idle" | "idle_blink" => "idle",
+        "climb_1" | "climb_2" => "climb",
+        other => other,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn map_state_to_sprite_key(
     state: PetState,
     active_job: Option<ActiveJobKind>,
     has_held_item: bool,
     is_coding: bool,
-    glasses: bool,
+    _glasses: bool,
     is_blinking: bool,
     vy: f32,
     is_drag_swinging: bool,
@@ -2977,8 +3844,213 @@ fn map_state_to_sprite_key(
             _ => "walk_4",
         },
         PetState::Idle if is_blinking => "idle_blink",
-        PetState::Idle if is_coding || glasses => "coding_buddy",
+        PetState::Idle if is_coding => "coding_buddy",
         _ if has_held_item => "holding",
         _ => "idle",
+    }
+}
+
+fn resolve_auto_placement_mode(
+    monitor_height: f32,
+    work_height: f32,
+    work_y: f32,
+    canvas_size: f32,
+    base_perch: Option<FloorSurface>,
+) -> &'static str {
+    if let Some(p) = base_perch {
+        if p.top >= work_y + canvas_size * 0.65 && (p.right - p.left) >= canvas_size * 1.1 {
+            return "window_perch";
+        }
+    }
+    if (monitor_height - work_height).abs() < 8.0 {
+        "top_right"
+    } else {
+        "bottom_right"
+    }
+}
+
+fn compute_placement_shelf(
+    mode: &str,
+    primary_work: (f32, f32, f32, f32),
+    canvas_size: f32,
+    pet_count: usize,
+    base_perch: Option<FloorSurface>,
+) -> Option<FloorSurface> {
+    let (wx, wy, ww, wh) = primary_work;
+    let wr = wx + ww;
+    let wb = wy + wh;
+    let zone_w = (360.0_f32)
+        .max(pet_count.max(1) as f32 * canvas_size * 1.15)
+        .min((ww - 16.0).max(canvas_size));
+    let top_shelf_y = wy + canvas_size + 12.0;
+
+    match mode {
+        "top_right" => Some(FloorSurface {
+            left: (wr - zone_w).max(wx + 8.0),
+            right: wr - 8.0,
+            top: top_shelf_y,
+            active: true,
+        }),
+        "top_left" => Some(FloorSurface {
+            left: wx + 8.0,
+            right: (wx + 8.0 + zone_w).min(wr - 8.0),
+            top: top_shelf_y,
+            active: true,
+        }),
+        "bottom_right" => Some(FloorSurface {
+            left: (wr - zone_w).max(wx + 8.0),
+            right: wr - 8.0,
+            top: wb,
+            active: true,
+        }),
+        "window_perch" => {
+            if let Some(p) = base_perch {
+                if p.top >= wy + canvas_size * 0.65 && (p.right - p.left) >= canvas_size * 1.1 {
+                    return Some(p);
+                }
+            }
+            Some(FloorSurface {
+                left: (wr - zone_w).max(wx + 8.0),
+                right: wr - 8.0,
+                top: top_shelf_y,
+                active: true,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn compute_personal_space_vx(
+    my_cx: f32,
+    my_cy: f32,
+    idx: usize,
+    others: &[(f32, f32, f32, bool)],
+    min_sep: f32,
+) -> f32 {
+    let mut push = 0.0_f32;
+    for (j, &(ox, oy, osize, ogrounded)) in others.iter().enumerate() {
+        if j == idx || !ogrounded {
+            continue;
+        }
+        let ocx = ox + osize * 0.5;
+        let ocy = oy + osize * 0.5;
+        if (my_cy - ocy).abs() >= min_sep * 0.7 {
+            continue;
+        }
+        let dx = my_cx - ocx;
+        if dx.abs() < min_sep {
+            let dir = if dx.abs() < 1.0 {
+                if idx < j { -1.0 } else { 1.0 }
+            } else {
+                dx.signum()
+            };
+            push += dir * 44.0;
+        }
+    }
+    push.clamp(-88.0, 88.0)
+}
+
+fn compute_cursor_dodge_vx(
+    my_cx: f32,
+    my_cy: f32,
+    cursor_x: f32,
+    cursor_y: f32,
+    approach_speed: f32,
+) -> f32 {
+    if approach_speed <= 320.0 {
+        return 0.0;
+    }
+    let dx = my_cx - cursor_x;
+    let dy = my_cy - cursor_y;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < 92.0 {
+        let dir = if dx.abs() < 1.0 { 1.0 } else { dx.signum() };
+        dir * 115.0
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn compute_placement_shelf_supports_corners_and_perch_fallback() {
+        let work = (0.0, 0.0, 1920.0, 1080.0);
+        assert!(compute_placement_shelf("bottom_floor", work, 160.0, 2, None).is_none());
+
+        let tr = compute_placement_shelf("top_right", work, 160.0, 2, None).expect("top_right");
+        assert!(tr.right <= 1912.0);
+        assert!((tr.top - 172.0).abs() < 0.01);
+
+        let tl = compute_placement_shelf("top_left", work, 160.0, 2, None).expect("top_left");
+        assert!((tl.left - 8.0).abs() < 0.01);
+
+        let br =
+            compute_placement_shelf("bottom_right", work, 160.0, 2, None).expect("bottom_right");
+        assert!((br.top - 1080.0).abs() < 0.01);
+
+        let valid_win = FloorSurface {
+            left: 200.0,
+            right: 900.0,
+            top: 260.0,
+            active: true,
+        };
+        assert_eq!(
+            compute_placement_shelf("window_perch", work, 160.0, 2, Some(valid_win)),
+            Some(valid_win)
+        );
+        // Falls back to top_right when active window is near top edge (maximized).
+        let max_win = FloorSurface {
+            left: 0.0,
+            right: 1920.0,
+            top: 0.0,
+            active: true,
+        };
+        assert_eq!(
+            compute_placement_shelf("window_perch", work, 160.0, 2, Some(max_win)),
+            Some(tr)
+        );
+    }
+
+    #[test]
+    fn personal_space_separates_overlapping_grounded_pets() {
+        let pets = vec![(500.0, 900.0, 160.0, true), (500.0, 900.0, 160.0, true)];
+        let v0 = compute_personal_space_vx(580.0, 980.0, 0, &pets, 115.0);
+        let v1 = compute_personal_space_vx(580.0, 980.0, 1, &pets, 115.0);
+        assert!(v0 < 0.0);
+        assert!(v1 > 0.0);
+    }
+
+    #[test]
+    fn cursor_dodge_triggers_only_on_fast_close_approach() {
+        assert_eq!(compute_cursor_dodge_vx(500.0, 500.0, 470.0, 500.0, 100.0), 0.0);
+        assert_eq!(compute_cursor_dodge_vx(500.0, 500.0, 300.0, 500.0, 500.0), 0.0);
+        assert!(compute_cursor_dodge_vx(500.0, 500.0, 470.0, 500.0, 450.0) > 0.0);
+    }
+
+    #[test]
+    fn resolve_auto_placement_prefers_perch_then_top_right_on_autohide() {
+        let valid_win = FloorSurface {
+            left: 200.0,
+            right: 900.0,
+            top: 260.0,
+            active: true,
+        };
+        assert_eq!(
+            resolve_auto_placement_mode(1080.0, 1080.0, 0.0, 160.0, Some(valid_win)),
+            "window_perch"
+        );
+        // Auto-hide taskbar + no valid perch -> top_right
+        assert_eq!(
+            resolve_auto_placement_mode(1080.0, 1080.0, 0.0, 160.0, None),
+            "top_right"
+        );
+        // Persistent taskbar + no valid perch -> bottom_right
+        assert_eq!(
+            resolve_auto_placement_mode(1080.0, 1032.0, 0.0, 160.0, None),
+            "bottom_right"
+        );
     }
 }

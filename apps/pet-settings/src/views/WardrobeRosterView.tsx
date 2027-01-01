@@ -1,5 +1,6 @@
-import { useState } from "react";
-import { Plus, Trash2, Headphones, Glasses, Upload, FolderOpen, Search } from "lucide-react";
+import { useEffect, useState } from "react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { Plus, Trash2, Upload, FolderOpen, Search } from "lucide-react";
 import type { DaemonTelemetry, Personality } from "../types";
 import { importPackPath, pickPackFile, pickShimejiFolder } from "../ipc";
 
@@ -57,6 +58,39 @@ export function WardrobeRosterView({ telemetry, onAction }: Props) {
     const selected = await pickShimejiFolder();
     if (selected) await handleImportPath(selected);
   };
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (!active) return;
+        const p = event.payload;
+        if (p.type === "enter" || p.type === "over") {
+          setDragOver(true);
+        } else if (p.type === "leave") {
+          setDragOver(false);
+        } else if (p.type === "drop") {
+          setDragOver(false);
+          const droppedPath = p.paths?.[0];
+          if (droppedPath) {
+            void handleImportPath(droppedPath);
+          }
+        }
+      })
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {
+        // Ignore outside Tauri WebView environments.
+      });
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   return (
     <div className="space-y-5">
@@ -134,32 +168,8 @@ export function WardrobeRosterView({ telemetry, onAction }: Props) {
               />
             </div>
 
-            {/* Proportional Accessories + Despawn (never overflows card right edge) */}
+            {/* Despawn (clean UI without misaligned vector accessories) */}
             <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                onClick={() => onAction("pet.update", { id: pet.id, headphones: !pet.headphones })}
-                title="Headphones"
-                className={`flex items-center gap-1 px-2 py-1.5 rounded-lg border text-[11px] font-medium transition ${
-                  pet.headphones
-                    ? "border-accent bg-accent/20 text-ink"
-                    : "border-borderline bg-base text-muted hover:text-ink"
-                }`}
-              >
-                <Headphones className="w-3.5 h-3.5" />
-                <span>Phones</span>
-              </button>
-              <button
-                onClick={() => onAction("pet.update", { id: pet.id, glasses: !pet.glasses })}
-                title="Glasses"
-                className={`flex items-center gap-1 px-2 py-1.5 rounded-lg border text-[11px] font-medium transition ${
-                  pet.glasses
-                    ? "border-accent bg-accent/20 text-ink"
-                    : "border-borderline bg-base text-muted hover:text-ink"
-                }`}
-              >
-                <Glasses className="w-3.5 h-3.5" />
-                <span>Glasses</span>
-              </button>
               <button
                 onClick={() => onAction("pet.despawn", { id: pet.id })}
                 disabled={config.pets.length <= 1}
@@ -263,21 +273,33 @@ export function WardrobeRosterView({ telemetry, onAction }: Props) {
                     : "border-borderline bg-surface hover:border-highlight/50"
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span
-                      className="h-3 w-3 rounded-full shrink-0"
-                      style={{ backgroundColor: card.accent_hex }}
+                <div className="flex items-center gap-2.5">
+                  {card.preview_data_url ? (
+                    <img
+                      src={card.preview_data_url}
+                      alt={card.name}
+                      className="h-14 w-14 rounded-xl bg-base/80 border border-borderline object-contain p-1 shrink-0"
                     />
-                    <span className="text-xs font-semibold text-ink truncate">{card.name}</span>
+                  ) : (
+                    <div className="h-14 w-14 rounded-xl bg-base/80 border border-borderline flex items-center justify-center shrink-0">
+                      <span
+                        className="h-4 w-4 rounded-full"
+                        style={{ backgroundColor: card.accent_hex }}
+                      />
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-ink truncate">{card.name}</span>
+                      <span className="text-[10px] text-muted shrink-0">
+                        {isActive ? "Active" : card.is_builtin ? "Built-in" : "Imported"}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-muted leading-snug line-clamp-2">
+                      {card.description || `by ${card.author}`}
+                    </p>
                   </div>
-                  <span className="text-[10px] text-muted shrink-0">
-                    {isActive ? "Active" : card.is_builtin ? "Built-in" : "Imported"}
-                  </span>
                 </div>
-                <p className="text-[11px] text-muted leading-snug line-clamp-2">
-                  {card.description || `by ${card.author}`}
-                </p>
                 <div className="flex items-center gap-1.5 pt-0.5">
                   <button
                     onClick={() =>

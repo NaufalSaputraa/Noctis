@@ -236,6 +236,18 @@ pub struct AppConfig {
     pub onboarding_completed: bool,
     #[serde(default)]
     pub run_at_startup: bool,
+    #[serde(default = "default_true")]
+    pub show_speech_bubbles: bool,
+    #[serde(default = "default_true")]
+    pub show_music_lyrics: bool,
+    #[serde(default)]
+    pub ghost_mode: bool,
+    #[serde(default)]
+    pub follow_cursor: bool,
+    #[serde(default = "default_placement_mode")]
+    pub placement_mode: String,
+    #[serde(default = "default_true")]
+    pub cursor_dodge: bool,
     #[serde(default = "default_registry_url")]
     pub registry_url: String,
 }
@@ -329,6 +341,10 @@ fn default_ai_model() -> String {
 fn default_webhook_port() -> u16 {
     38471
 }
+fn default_placement_mode() -> String {
+    "auto".to_string()
+}
+
 fn default_registry_url() -> String {
     "https://raw.githubusercontent.com/NaufalSaputraa/Noctis/main/registry.json".to_string()
 }
@@ -362,6 +378,12 @@ impl Default for AppConfig {
             pocket: Vec::new(),
             onboarding_completed: false,
             run_at_startup: false,
+            show_speech_bubbles: true,
+            show_music_lyrics: true,
+            ghost_mode: false,
+            follow_cursor: false,
+            placement_mode: default_placement_mode(),
+            cursor_dodge: true,
             registry_url: default_registry_url(),
         }
     }
@@ -399,6 +421,17 @@ impl AppConfig {
                 if cfg.webhook.port < 1024 {
                     cfg.webhook.port = default_webhook_port();
                 }
+                if !matches!(
+                    cfg.placement_mode.as_str(),
+                    "auto"
+                        | "bottom_floor"
+                        | "top_right"
+                        | "top_left"
+                        | "bottom_right"
+                        | "window_perch"
+                ) {
+                    cfg.placement_mode = default_placement_mode();
+                }
                 (cfg, false)
             }
             _ => (Self::default(), true),
@@ -415,5 +448,59 @@ impl AppConfig {
             .find(|r| r.id == id)
             .map(|r| r.enabled)
             .unwrap_or(true)
+    }
+
+    pub fn should_show_speech_bubble(&self, cinema_ghost: bool) -> bool {
+        self.show_speech_bubbles && self.preset != "deep_focus" && !cinema_ghost
+    }
+
+    pub fn should_show_music_lyrics(&self, cinema_ghost: bool) -> bool {
+        self.show_music_lyrics && self.should_show_speech_bubble(cinema_ghost)
+    }
+}
+
+#[cfg(test)]
+mod v12_tests {
+    use super::*;
+
+    #[test]
+    fn speech_bubble_suppressed_in_deep_focus_and_cinema() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.should_show_speech_bubble(false));
+        assert!(cfg.should_show_music_lyrics(false));
+        assert!(!cfg.should_show_speech_bubble(true));
+        assert!(!cfg.should_show_music_lyrics(true));
+
+        cfg.preset = "deep_focus".to_string();
+        assert!(!cfg.should_show_speech_bubble(false));
+        assert!(!cfg.should_show_music_lyrics(false));
+
+        cfg.preset = "chill".to_string();
+        cfg.show_music_lyrics = false;
+        assert!(cfg.should_show_speech_bubble(false));
+        assert!(!cfg.should_show_music_lyrics(false));
+
+        cfg.show_music_lyrics = true;
+        cfg.show_speech_bubbles = false;
+        assert!(!cfg.should_show_speech_bubble(false));
+        assert!(!cfg.should_show_music_lyrics(false));
+    }
+
+    #[test]
+    fn placement_mode_defaults_and_sanitizes() {
+        let def = AppConfig::default();
+        assert_eq!(def.placement_mode, "auto");
+        assert!(def.cursor_dodge);
+
+        let (valid, fallback) = AppConfig::parse_or_default(
+            "schema_version = 1\nplacement_mode = \"top_right\"\ncursor_dodge = false\n",
+        );
+        assert!(!fallback);
+        assert_eq!(valid.placement_mode, "top_right");
+        assert!(!valid.cursor_dodge);
+
+        let (sanitized, _) =
+            AppConfig::parse_or_default("schema_version = 1\nplacement_mode = \"moon\"\n");
+        assert_eq!(sanitized.placement_mode, "auto");
     }
 }
